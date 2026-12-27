@@ -174,3 +174,8 @@ To fix something yourself, fork the repository, make the change, run the tests a
 - `agent/SOUL.md`: the instructions for `family-agent`
 - `counter/family-counter.js`: the counter for each person's computers
 - `test/test_family_limit.py`: the tests. Run them with `python3 -m unittest discover test`. They need Node.js.
+
+## Contributors
+
+- [@hiworldlain](https://github.com/hiworldlain) — project creator and maintainer
+- [@1780628162w-ops](https://github.com/1780628162w-ops) — counter accuracy, quota attribution, and cross-platform reliability
