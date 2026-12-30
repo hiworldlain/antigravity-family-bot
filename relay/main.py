@@ -191,9 +191,13 @@ class FirestoreStore(Store):
             return False
         ref = self._config()
 
+        existing = None
+
         @self._fs.transactional
         def run(tx):
-            if ref.get(transaction=tx).exists:
+            nonlocal existing
+            snap = ref.get(transaction=tx)
+            if snap.exists and (existing := (snap.to_dict() or {}).get("token_sha256")):
                 return False
             tx.set(ref, {"token_sha256": new_hash, "claimed_at": int(self.clock())})
             return True
@@ -203,6 +207,8 @@ class FirestoreStore(Store):
                 return False
             if claimed := run(self._client.transaction()):
                 self._hash, self._hash_at = new_hash, time.monotonic()
+            elif existing:
+                self._hash, self._hash_at = existing, time.monotonic()
             return claimed
 
     def _maybe_cleanup(self, topic: str):
@@ -349,10 +355,12 @@ class RelayHandler(BaseHTTPRequestHandler):
         return state == "ok"
 
     def _read_body(self) -> bytes | None:
+        if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length") or ()) > 1:
+            return self._json(400, {"error": "invalid_length"})
         size = self.headers.get("Content-Length")
         if size is None:
             return self._json(411, {"error": "length_required"})
-        if not size.isdecimal():
+        if not (size.isascii() and size.isdecimal()):
             return self._json(400, {"error": "invalid_length"})
         if (expected := int(size)) > MAX_BODY_BYTES:
             return self._json(413, {"error": "payload_too_large"})

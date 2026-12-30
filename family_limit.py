@@ -235,7 +235,7 @@ def save(path, data):
 def hermes_setting(name):
     """A setting of the owner's own Hermes bot."""
     env = HERMES / ".env"
-    for line in env.read_text(encoding="utf-8").splitlines() if env.exists() else ():
+    for line in env.read_text(encoding="utf-8").lstrip("\ufeff").splitlines() if env.exists() else ():
         key, found, value = line.strip().partition("=")
         if not key.startswith("#") and found and re.sub(r"^export\s+", "", key.strip()) == name:
             value = value.strip()
@@ -309,17 +309,19 @@ def plan_news(readings, told):
         was_empty = bool(old and old.get("empty", old_left <= 0))
         reset_shifted = bool(old_reset and now < seconds(reset) and (
             seconds(old_reset) <= now or seconds(reset) > seconds(old_reset) + DAY))
+        hold_left = old["hold_left"] if (reset_shifted and old and finite(old.get("hold_left"))) else old_left
         back = bool(old and (
             left > old_left + 0.1
             or (left >= 0.995 and old_left < 0.98)
-            or (reset_shifted and (left > old_left + 0.005 or left >= 0.995))
+            or (reset_shifted and (left > hold_left + 0.005 or left >= 0.995))
         ))
-        if (empty and not was_empty) or (back and old_left < 0.995):
+        if (empty and not was_empty) or (back and min(old_left, hold_left) < 0.995):
             lines.append(quota_line(name, left, reset))
         told[name] = fresh if not old or back else {
             "empty": was_empty or empty,
             "left": min(left, old_left),
             "reset": old_reset if reset_shifted else reset,
+            **({"hold_left": hold_left} if reset_shifted else {}),
         }
     return lines
 
@@ -419,11 +421,14 @@ def check():
     with use_lock:
         now, bot, use = time.time(), load(BOT), load(USE)
         apply_fetched(bot, use, fetched, now)
+        if use.get("quotas"):
+            split([], use)  # Settle pre-reset drops with freshly fetched reports before weekly summary or rollover.
         news = week_news(use, bot)  # Before the split starts a new week.
         quotas = use.get("quotas", {})
         split([r for r in readings if r[3] >= quotas.get(r[0], {}).get("since", 0)], use, plan_shares(bot))
         news += person_news(use, bot["people"], bot["owner"]) + counter_news(use, bot)
         use["unsent"] += news
+        del use["unsent"][:-100]
         asking, pausing, offering = ask_job(use, bot), pause_jobs(use, bot), offer_job(use, bot)
         watch_counters(use, bot)
         save(USE, use)
@@ -436,7 +441,9 @@ def check():
         with use_lock:
             use = load(USE)
             drop_sent(use, sent)
-            use.update({key: value for key, value in done.items() if value})
+            for key, value in done.items():
+                if value and (key != "offered" or value[0] >= (use.get("offered") or [0])[0]):
+                    use[key] = value
             save(USE, use)
 
 
@@ -483,10 +490,15 @@ def send(bot, chat, text):
 # -------------------------------------------------------------------- Shares
 
 
-THIRD_PARTY_MODELS = re.compile(r"(?:^|-)(claude|gpt|openai|anthropic|sonnet|opus|haiku|o[134])(?:-|$)", re.I)
+THIRD_PARTY_MODELS = re.compile(
+    r"(?:^|[^a-z0-9])(claude|gpt|openai|anthropic|sonnet|opus|haiku|o[1-9]|oss|deepseek|qwen|kimi|moonshot|grok|xai|llama|meta|mistral|codestral|glm|minimax)(?:$|[^a-z0-9])",
+    re.I,
+)
 GEMINI_MODELS = re.compile(
-    r"(?:^|-)(gemini|neon|carbon|hydrogen|helium|argon|orchestrator|genie|antigravity|auto|pro|flash|flash-lite)(?:-|$)", re.I)
-HEAVY_MODELS = re.compile(r"(?:^|-)(opus|argon)(?:-|$)", re.I)
+    r"(?:^|[^a-z0-9])(gemini|gemma|google|neon|carbon|hydrogen|helium|argon|krypton|xenon|radon|oganesson|lithium|beryllium|boron|nitrogen|oxygen|fluorine|sodium|magnesium|silicon|phosphorus|sulfur|chlorine|orchestrator|genie|antigravity|learnlm|auto|pro|flash|flash-lite|ultra|nano)(?:$|[^a-z0-9])",
+    re.I,
+)
+HEAVY_MODELS = re.compile(r"(?:^|[^a-z0-9])(opus|argon)(?:$|[^a-z0-9])", re.I)
 
 
 def add_tokens(person, quota, model, counts):
@@ -607,7 +619,9 @@ def ingest_messages(messages, last, bot, use, now, moved=False, polled_topics=No
     cur = {"time": last["time"], "ids": list(last.get("ids") or ()), "topics": dict(last.get("topics") or {})}
     seen_msg_ids = set(cur["ids"])
     counts_by_topic, max_by_topic = {}, {}
-    for message in sorted((m for m in messages if m.get("event") == "message"), key=lambda m: m["time"]):
+    valid_msgs = (m for m in messages if isinstance(m, dict) and m.get("event") == "message"
+                  and isinstance(m.get("id"), str) and finite(m.get("time")))
+    for message in sorted(valid_msgs, key=lambda m: m["time"]):
         topic = message.get("topic")
         msg_time = int(message["time"])
         if topic in bot["people"]:
@@ -724,10 +738,13 @@ def plain(name):
 
 def model_name(text):
     """A model like "gemini-4-pro-high". The agent reads this too, and someone could send whole sentences in its place."""
-    name = re.sub(r"[^a-z0-9.]+", "-", str(text).lower()).strip("-")
-    if re.fullmatch(
-        r"(auto|pro|flash(-lite)?|(gemini|claude|gpt|orchestrator|neon|carbon|hydrogen|helium|argon|genie|antigravity|sonnet|opus|haiku|o[134])"
-        r"(-[a-z0-9.]{1,14}){0,6})", name
+    raw = str(text).strip()
+    if "\n" not in raw and "\r" not in raw:
+        raw = re.sub(r"^(?:publishers/[a-z0-9_-]+/)?models/", "", raw, flags=re.I)
+    name = re.sub(r"[^a-z0-9.]+", "-", raw.lower()).strip("-.")
+    if "\n" not in raw and "\r" not in raw and re.fullmatch(
+        r"(auto|pro|flash(-lite)?|ultra|nano|(gemini|gemma|google|claude|gpt|openai|anthropic|orchestrator|neon|carbon|hydrogen|helium|argon|krypton|xenon|radon|oganesson|lithium|beryllium|boron|nitrogen|oxygen|fluorine|sodium|magnesium|silicon|phosphorus|sulfur|chlorine|genie|antigravity|learnlm|sonnet|opus|haiku|o[1-9]|oss|deepseek|qwen|kimi|moonshot|grok|xai|llama|meta|mistral|codestral|glm|minimax)"
+        r"([-.][a-z0-9][a-z0-9.]{0,15}){0,6})", name
     ):
         return name
     if THIRD_PARTY_MODELS.search(name):
@@ -1170,7 +1187,7 @@ def token_cost(known, model):
 
 
 def guess(model):
-    return 0.25 if re.search("flash|haiku|oss", model, re.I) else 1  # Small models cost about a quarter.
+    return 0.25 if re.search(r"(?:^|[^a-z0-9])(flash|haiku|oss|mini|nano|lite)(?:$|[^a-z0-9])", model, re.I) else 1  # Small models cost about a quarter.
 
 
 def counter_news(use, bot):
@@ -1483,6 +1500,7 @@ def send_offer(job):
                 relay_post(url, topic, json.dumps({"version": version, "part": part, "of": len(pieces), "data": data}), token=token)
             done.add(url)
         except urllib.error.HTTPError as error:
+            error.close()
             failed = True
             rate_limited = rate_limited or error.code == 429
         except OFFLINE:
@@ -1514,7 +1532,7 @@ def plan_line(line):
 def read_plan(bot):
     """The Pros of each person, from the file that the owner or the family agent writes."""
     plan = {}
-    for line in Path(bot["plan"]).read_text(encoding="utf-8").splitlines():
+    for line in Path(bot["plan"]).read_text(encoding="utf-8").lstrip("\ufeff").splitlines():
         if re.match(r"\s*[-*]\s", line):
             name, number = plan_line(line)
             if not number:
@@ -1530,7 +1548,7 @@ def read_plan(bot):
 def write_plan(bot, changes):
     """Applies one or more plan edits atomically in a single file replacement."""
     file = Path(bot["plan"])
-    lines = file.read_text(encoding="utf-8").splitlines()
+    lines = file.read_text(encoding="utf-8").lstrip("\ufeff").splitlines()
     for name, number in changes.items():
         at = next((i for i, line in enumerate(lines) if (plan_line(line)[0] or "").lower() == name.lower()), len(lines))
         lines[at:at + 1] = [f"- {name}: {number}"] if number else []
@@ -1560,6 +1578,9 @@ def follow_plan(bot):
 def change_plan(bot, changes):
     """Changes the Pros of several people at once, or of nobody if something is wrong. Without Pros, someone is taken out."""
     with changing:
+        if latest := load(BOT):
+            bot.clear()
+            bot.update(latest)
         try:
             plan = read_plan(bot)
         except (OSError, ValueError) as error:
@@ -1995,7 +2016,7 @@ def owner_command(bot, text):
         return manual_reset(bot, rest)
     if base == "/donemove":
         return finish_move(bot)
-    changes, known = {}, {person["name"].lower(): person["pros"] for person in bot["people"].values()}
+    changes, known = {}, {person["name"].lower(): person["pros"] for person in (load(BOT).get("people") or bot["people"]).values()}
     parts = re.split(r"(?:^|\s)/(add|remove)(?:@\w+)?(?=\s|$)", text, flags=re.I)[1:]
     for word, rest in zip(parts[::2], parts[1::2]):
         cleaned = rest.strip(" ,;\n\uff0c\u3001")
@@ -2004,12 +2025,13 @@ def owner_command(bot, text):
             changes[name] = 0 if word.lower() == "remove" else int(number or known.get(name.lower(), 1))
             if word.lower() == "add" and not changes[name]:
                 return f"To take {name} out, send /remove {name}"
-    return change_plan(bot, changes) if changes else overview(bot)
+    return change_plan(bot, changes) if changes else overview(load(BOT) or bot)
 
 
 def finish_move(bot):
     """Owner-only /donemove command: stops polling/mirroring to the old relay immediately."""
     with use_lock:
+        bot = load(BOT) or bot
         use = load(USE)
         if not use.pop("move", None):
             return "No relay migration is in progress."
@@ -2032,6 +2054,7 @@ def manual_reset(bot, target=""):
     live = {name: (left, reset) for name, left, reset in try_quota() if left is not None}
     now, reset_names = time.time(), []
     with use_lock:
+        bot = load(BOT) or bot
         use = load(USE)
         quotas, told, recent = use.setdefault("quotas", {}), use.setdefault("plan", {}), use.setdefault("recent", {})
         for name in names:
@@ -2174,8 +2197,10 @@ def own_counter(bot, code):
     program = counter_program(bot, use) if is_owner else (released.get("program") or counter_program(bot, use))
     base_url, token = active_relay(bot)
     move = use.get("move")
-    if (token or move) and relay_line(bot, use) not in program:
-        base_url = move["from"] if move else DEFAULT_RELAY
+    saved_relay = use.get("relay")
+    prev_url = saved_relay[0] if isinstance(saved_relay, list) and saved_relay else (saved_relay if isinstance(saved_relay, str) else "")
+    if (token or move or (prev_url and prev_url != base_url)) and relay_line(bot, use) not in program:
+        base_url = (move["from"] if move else prev_url) or DEFAULT_RELAY
     config = json.dumps({"url": f"{base_url}/{code}", "updates": f"{base_url}/{bot['updates']}", "version": version,
                          "key": openssl("rsa", "-in", KEY, "-pubout").decode()})
     return program.replace("const CONFIG = {};", f"const CONFIG = {config};", 1)
@@ -2337,7 +2362,10 @@ def keep_asking():
                 parts.append(GROUP_DIRECT_RULE)
             # The chat before it can be in another language, and a name in Chinese doesn't make the message Chinese.
             sample = text or (quoted[1] if quoted else " ".join(snippet for _, _, _, snippet, _ in recent))
-            chinese = set(re.findall("[\u4e00-\u9fff]", sample)) - set("".join(person["name"] for person in people))
+            for person in people:
+                for token in sorted(re.findall("[\u4e00-\u9fff]+", person["name"]), key=len, reverse=True):
+                    sample = sample.replace(token, " ")
+            chinese = bool(re.search("[\u4e00-\u9fff]", sample))
             language = "Chinese" if chinese else "the language of the message above, which is not Chinese"
             parts.append(f"[Write your answer in {language}.]")
             reply = agent_reply(str(chat["id"]), title, hidden, "\n\n".join(parts))
@@ -2397,7 +2425,7 @@ def follow_agent(reply, text):
 LEAVE_WORDS = set("remove delete drop kick leave leaves out zero nothing none \u5220 \u79fb \u8e22 \u9000 \u96f6 \u8d70".split())
 EVERYONE_WORDS = set("everyone everybody all each every".split())
 CHINESE_EVERYONE = ("大家", "所有人", "每人", "每个人", "全员", "全都", "全部人")
-CHINESE_NON_QTY = re.compile(r"一下(?:子|下)?|一[点些起样直般定会儿天周次]|一小时|十分|两下|万一")
+CHINESE_NON_QTY = re.compile(r"一下(?:子|下)?|一[点些起样直般定会儿天周次]|一小时|十分|两下|万一|(?:周|星期)[一二三四五六]")
 NUMBER_WORDS = {word: number for number, word in enumerate(
     "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen "
     "twenty".split(), 1)}
@@ -2544,10 +2572,10 @@ def setup(plan=""):
     newest = here.parent / "counter" / COUNTER.name
     had_release = RELEASE.exists()
     if here != SCRIPT.resolve():
-        shutil.copyfile(here, SCRIPT)
-        shutil.copyfile(newest, COUNTER)
+        write_atomic(SCRIPT, here.read_text(encoding="utf-8"))
+        write_atomic(COUNTER, newest.read_text(encoding="utf-8"))
     elif not COUNTER.exists() and newest.exists():
-        shutil.copyfile(newest, COUNTER)
+        write_atomic(COUNTER, newest.read_text(encoding="utf-8"))
     ensure_update_key()
     # Claim the relay ONLY after all local setup and Telegram checks succeed so a failure never bricks a claimed relay.
     if chosen_relay:

@@ -45,6 +45,7 @@ gcloud alpha firebase security-rules release "cloud.firestore/$DB" --source=fire
 
 describe gcloud run services describe "$SERVICE" --region="$REGION" --format='value(status.url)' || true
 EXISTING_URL="$OUT"
+case "${CLAIM_SECRET:-}${RELAY_COLLECTION_PREFIX:-}" in *,*) echo "CLAIM_SECRET and RELAY_COLLECTION_PREFIX must not contain commas." >&2; exit 1 ;; esac
 ENV_VARS="FIRESTORE_DATABASE=$DB${RELAY_COLLECTION_PREFIX:+,RELAY_COLLECTION_PREFIX=$RELAY_COLLECTION_PREFIX}"
 if [ -z "$EXISTING_URL" ] || [ -n "${CLAIM_SECRET:-}" ]; then
   CLAIM_SECRET="${CLAIM_SECRET:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')}"

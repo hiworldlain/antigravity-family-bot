@@ -54,8 +54,8 @@ const detach = (cmd, args, opts) => {
 };
 const background = (task) => detach(process.execPath, [__filename, task]);
 const SYSTEM = { darwin: 'Mac', win32: 'Windows' }[process.platform] || 'Linux';
-const THIRD_PARTY = /(?:^|[^a-z0-9])(claude|gpt|openai|anthropic|sonnet|opus|haiku|o[134])(?:$|[^a-z0-9])/i;
-const GEMINI_MODEL = /(?:^|[^a-z0-9])(gemini|neon|carbon|hydrogen|helium|argon|orchestrator|genie|antigravity|auto|pro|flash|flash[-_ ]?lite)(?:$|[^a-z0-9])/i;
+const THIRD_PARTY = /(?:^|[^a-z0-9])(claude|gpt|openai|anthropic|sonnet|opus|haiku|o[1-9]|oss|deepseek|qwen|kimi|moonshot|grok|xai|llama|meta|mistral|codestral|glm|minimax)(?:$|[^a-z0-9])/i;
+const GEMINI_MODEL = /(?:^|[^a-z0-9])(gemini|gemma|google|neon|carbon|hydrogen|helium|argon|krypton|xenon|radon|oganesson|lithium|beryllium|boron|nitrogen|oxygen|fluorine|sodium|magnesium|silicon|phosphorus|sulfur|chlorine|orchestrator|genie|antigravity|learnlm|auto|pro|flash|flash[-_ ]?lite|ultra|nano)(?:$|[^a-z0-9])/i;
 const GENERIC_MODEL = /^(auto|default|unknown|orchestrator|gemini)$/i;
 const kind = (model) => (THIRD_PARTY.test(String(model || '')) ? 'other' : GEMINI_MODEL.test(String(model || '')) ? 'gemini' : 'other');
 
@@ -71,6 +71,7 @@ const input = () => new Promise((done) => {
     if (data) done(data);
   });
   process.stdin.on('end', () => done(parse(text) || {}));
+  process.stdin.on('error', () => done(parse(text) || {}));
   setTimeout(() => done(parse(text) || {}), 2000).unref();
 });
 
@@ -255,19 +256,19 @@ function withDb(db, fn, fallback = null) {
 }
 
 function readGenRows(db, afterIdx = -1) {
+  const specific = (name) => (name && !GENERIC_MODEL.test(name) ? name : '');
   return withDb(db, (base) => {
     const raw = base.prepare('SELECT idx, data FROM gen_metadata WHERE idx > ? ORDER BY idx').all(afterIdx);
     let lastModel = afterIdx >= 0 && raw.length
       ? base.prepare('SELECT data FROM gen_metadata WHERE idx <= ? ORDER BY idx DESC LIMIT 3').all(afterIdx)
-          .map((p) => decodeGenMetadata(p.data)?.model).find(Boolean) || ''
+          .map((p) => decodeGenMetadata(p.data)?.model).find((m) => specific(m)) || ''
       : '';
     const rows = [];
     for (const r of raw) {
       const d = decodeGenMetadata(r.data);
       if (!d) continue;
-      if (d.model) lastModel = d.model;
-      else if (lastModel) d.model = lastModel;
-      rows.push({ idx: Number(r.idx), ...d });
+      if (specific(d.model) || (!lastModel && d.model)) lastModel = d.model;
+      rows.push({ idx: Number(r.idx), ...d, inheritedModel: d.model ? '' : lastModel });
     }
     return { rows, lastModel };
   }, null);
@@ -290,7 +291,7 @@ function takeSig(bag, ts, a, b, matchSteps = null) {
     && !(matchSteps && steps?.length && !matchSteps.some((s) => steps.includes(s))));
   return i >= 0 && bag.splice(i, 1).length > 0;
 }
-const tokenNums = (row) => [row.input_tokens, row.cache_read_tokens, row.output_tokens].filter(Number.isFinite);
+const tokenNums = (row) => [row.input_tokens, row.cache_creation_input_tokens, row.cache_write_tokens, row.cache_read_tokens, row.output_tokens].filter(Number.isFinite);
 const hasTokenFields = (row) => tokenNums(row).some((n) => n >= 0);
 const hasTokens = (row) => tokenNums(row).some((n) => n > 0);
 const parseRow = (line) => { const row = line.includes('_tokens"') && parse(line); return row && typeof row === 'object' ? row : null; };
@@ -311,8 +312,16 @@ const samePath = (a, b) => Boolean(a && b) && pathKey(a) === pathKey(b);
 
 function fullTranscript(chat) {
   if (!chat) return '';
-  const dir = path.dirname(chat), full = path.join(dir, 'transcript_full.jsonl'), chunks = path.join(dir, 'chunks', 'transcript_full');
-  return realPath(changed(full) ? full : !changed(chat) && jsonls(chunks).length ? chunks : chat);
+  let st = null;
+  try { st = fs.statSync(chat); } catch {}
+  const baseDir = st?.isDirectory() ? chat : path.dirname(chat);
+  const logsDir = path.basename(path.dirname(baseDir)) === 'chunks' ? path.dirname(path.dirname(baseDir)) : baseDir;
+  const full = path.join(logsDir, 'transcript_full.jsonl'), chunks = path.join(logsDir, 'chunks', 'transcript_full');
+  if (changed(full)) return realPath(full);
+  if (jsonls(chunks).length) return realPath(chunks);
+  const compactChunks = path.join(logsDir, 'chunks', 'transcript');
+  if (baseDir !== logsDir && jsonls(compactChunks).length) return realPath(compactChunks);
+  return realPath(chat);
 }
 
 function readFileSlice(fullPath, start, len) {
@@ -429,8 +438,15 @@ function count(event, model, opts = {}) {
     if (tail.startByte > 0 && genRows.some((g) => !g.ts && g.steps.length && !g.steps.some((s) => stepTimes.has(s)))) {
       linesOf(readTranscriptRange(chat, 0, tail.startByte).buf).forEach((l) => noteStep(l, stepTimes));
     }
-    const stepModel = new Map(genRows.flatMap((g) => (g.model ? g.steps.map((s) => [s, g.model]) : [])));
+    const stepModel = new Map(genRows.flatMap((g) => {
+      const m = g.model || g.inheritedModel;
+      return m ? g.steps.map((s) => [s, m]) : [];
+    }));
     const specific = (name) => (name && !GENERIC_MODEL.test(name) ? name : '');
+    const trStepModel = new Map();
+    for (const row of newRows) {
+      if (row && Number.isFinite(row.step_index) && specific(String(row.model || ''))) trStepModel.set(row.step_index, String(row.model));
+    }
     const genSigs = known.genSigs.slice(), trSigs = known.trSigs.slice();
     const rows = [];
     let genChanged = false;
@@ -454,7 +470,9 @@ function count(event, model, opts = {}) {
       g.steps.forEach((s) => genSteps.add(s));
       see(g.steps);
       if (takeSig(trSigs, ts, rawSig, fullSig)) continue; // Already counted via transcript (missing or +1 shifted step_index).
-      rows.push([ts, g.model || specific(model) || gen.lastModel || model, g.input, g.cached, g.output]);
+      const resolvedGen = specific(g.model) || g.steps.map((s) => trStepModel.get(s)).find(Boolean)
+        || specific(model) || specific(g.inheritedModel) || g.model || g.inheritedModel || gen.lastModel || model;
+      rows.push([ts, resolvedGen, g.input, g.cached, g.output]);
       genSigs.push([ts, rawSig, fullSig, g.steps]);
     }
 
@@ -512,7 +530,7 @@ function count(event, model, opts = {}) {
     if (rows.length && !withLock('queue.lock', 2000, () => (
       fs.appendFileSync(file('waiting.txt'), rows.map((r) => JSON.stringify([...r, crypto.randomBytes(4).toString('hex')]) + '\n').join('')), true
     ), false)) return -1;
-    if (tail.total > 0 || rows.length || genChanged || migrated) save(place(id), JSON.stringify(known));
+    if (tail.total > 0 || rows.length || genChanged || migrated) write(place(id), JSON.stringify(known));
     return rows.length;
   }, -1);
 }
@@ -714,7 +732,7 @@ async function check(fromUpdated = false) {
       touch('synced');
     }
     const late = compare();
-    fast = late > 0;
+    fast = fromUpdated || late > 0;
     needSend = Boolean(late || pending());
   } finally {
     unlock(lock, token);
@@ -895,13 +913,16 @@ const DARWIN_RELOAD = 'trap "" TERM; launchctl bootout "gui/$(id -u)/$1"; '
   + 'for i in 1 2 3 4 5 6 7 8 9 10; do if launchctl bootstrap "gui/$(id -u)" "$2"; then : > "$3"; exit 0; fi; '
   + '[ "$i" = 10 ] || sleep 0.4; done; rm -f "$3"; exit 1';
 
+const schtasksBin = () => (process.env.PATH || '').split(path.delimiter)
+  .map((dir) => path.join(dir, 'schtasks.exe')).find(changed) || 'schtasks';
+
 // Makes Antigravity run the counter, and the computer the 5-minute background check.
 function register(deferReload = false) {
   const hooks = readHooks();
   const run = [{ type: 'command', command: command(), timeout: 15 }];
   hooks['family-counter'] = Object.fromEntries(EVENTS.map((event) => [event, run]));
   write(HOOKS, JSON.stringify(hooks, null, 2) + '\n');
-  const escape = (text) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+  const escape = (text) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   if (process.platform === 'darwin') {
     const xml = (text) => '<string>' + escape(text) + '</string>';
     const plistText = '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>\n<key>Label</key>' + xml(TASK)
@@ -928,7 +949,7 @@ function register(deferReload = false) {
       + escape('--headless cmd /c ""' + file('run.cmd') + '" check"') + '</Arguments></Exec></Actions></Task>';
     if (read(file('task')) !== task) {
       fs.writeFileSync(file('task.xml'), '\ufeff' + task, 'utf16le');
-      const made = spawnSync('schtasks', ['/Create', '/F', '/TN', TASK, '/XML', file('task.xml')], { windowsHide: true });
+      const made = spawnSync(schtasksBin(), ['/Create', '/F', '/TN', TASK, '/XML', file('task.xml')], { windowsHide: true });
       if (made.status === 0) save(file('task'), task);
       else console.error('Warning: Windows Task Scheduler could not register the 5-minute background check (status ' + made.status + ').');
     }
@@ -938,7 +959,7 @@ function register(deferReload = false) {
 
 function stopTask() {
   if (process.platform === 'darwin') spawnSync('launchctl', ['bootout', 'gui/' + (process.getuid ? process.getuid() : 501) + '/' + TASK]);
-  if (process.platform === 'win32') spawnSync('schtasks', ['/Delete', '/F', '/TN', TASK], { windowsHide: true });
+  if (process.platform === 'win32') spawnSync(schtasksBin(), ['/Delete', '/F', '/TN', TASK], { windowsHide: true });
 }
 
 function cmdPath(target) {
@@ -956,7 +977,7 @@ function command() {
   if (process.platform === 'win32') {
     const run = file('run.cmd');
     // cmd.exe reads batch files in OEM codepage, so substitute env vars for user profile paths and escape '%'.
-    write(run, '@echo off\r\nsetlocal\r\n' + (inside ? 'set ELECTRON_RUN_AS_NODE=1\r\n' : '')
+    write(run, '@echo off\r\nsetlocal\r\nset FAMILY_COUNTER_VIA_CMD=1\r\n' + (inside ? 'set ELECTRON_RUN_AS_NODE=1\r\n' : '')
       + '"' + cmdPath(process.execPath) + '" "%~dp0family-counter.js" %*\r\n');
     return '"' + run + '" hook';
   }
@@ -989,14 +1010,19 @@ async function setUp() {
     return;
   }
   if (fs.existsSync(HOOKS) && !hooks['family-counter']) fs.copyFileSync(HOOKS, HOOKS + '.backup');
+  const prevCfg = parse(/const CONFIG = (\{.*\});/.exec(read(COUNTER))?.[1] || '');
+  const prevTopic = typeof prevCfg?.url === 'string' ? prevCfg.url.split('/').pop() : '';
+  if (prevTopic && prevTopic !== String(CONFIG.url).split('/').pop()) {
+    [file('pause.json'), file('waiting.txt'), file('sending.txt'), file('moving.txt'), file('reported')].forEach((f) => rm(f));
+  }
   const fromCopy = !samePath(path.resolve(__filename), path.resolve(COUNTER));
-  if (fromCopy) retryFs(() => fs.copyFileSync(__filename, COUNTER));
+  if (fromCopy) save(COUNTER, fs.readFileSync(__filename, 'utf8'));
   // Only work from now on counts.
   save(file('since'), String(Date.now()));
   save(file('chats.json'), JSON.stringify(Object.fromEntries(chats().map(({ id, db, tr, at }) =>
     [id, { at, made: requests(db) || 0, genIdx: maxGenIdx(db), counted: counts(id).counted, blank: counts(id).blank, ...(tr ? { tr } : {}) }]))));
   touch('checked');
-  [file('states.json'), file('task'), file('synced'), file('plist-loaded'), PLIST].forEach((f) => rm(f));
+  [file('states.json'), file('failed'), file('task'), file('synced'), file('plist-loaded'), PLIST].forEach((f) => rm(f));
   register();
   console.log('Done. Restart Antigravity, and the family bot shows your share from now on.');
   if (fromCopy) console.log('You can now delete the downloaded copy at ' + __filename + ' (it contains your private counter token).');
@@ -1008,20 +1034,22 @@ function remove() {
   if (Object.keys(hooks).length) write(HOOKS, JSON.stringify(hooks, null, 2) + '\n');
   stopTask();
   [Object.keys(hooks).length ? '' : HOOKS, HOOKS + '.backup', PLIST].filter(Boolean).forEach((f) => rm(f));
-  const deferCmdCleanup = () => detach('cmd.exe', ['/d', '/s', '/c', '"ping -n 2 127.0.0.1 >nul & rd /s /q "%FC_DIR%""'],
+  const deferCmdCleanup = (forceAll = false) => detach('cmd.exe', ['/d', '/s', '/c',
+    forceAll ? '"ping -n 2 127.0.0.1 >nul & rd /s /q "%FC_DIR%""'
+      : '"ping -n 2 127.0.0.1 >nul & del /f /q "%FC_DIR%\\run.cmd" >nul 2>nul & rd "%FC_DIR%" >nul 2>nul"'],
     { cwd: os.tmpdir(), windowsVerbatimArguments: true, env: { ...process.env, FC_DIR: DIR } });
-  const viaRunCmd = process.platform === 'win32' && fs.existsSync(file('run.cmd'));
+  const viaRunCmd = process.platform === 'win32' && process.env.FAMILY_COUNTER_VIA_CMD === '1' && fs.existsSync(file('run.cmd'));
   if (viaRunCmd) {
     // Delete all state and secrets now, but leave run.cmd for 1s so an outer cmd.exe running run.cmd exits 0 cleanly.
     for (const e of list(DIR)) {
       if (e.name.toLowerCase() !== 'run.cmd') rm(file(e.name), { recursive: true });
     }
-    deferCmdCleanup();
+    deferCmdCleanup(false);
   } else {
     try {
       fs.rmSync(DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     } catch {
-      if (process.platform === 'win32') deferCmdCleanup();
+      if (process.platform === 'win32') deferCmdCleanup(true);
     }
   }
   console.log('Removed. Restart Antigravity.');

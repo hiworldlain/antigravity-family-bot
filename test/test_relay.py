@@ -4,6 +4,7 @@ import json
 import operator
 import os
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -289,12 +290,18 @@ class RelayTest(unittest.TestCase):
 
         # Truncated POST body (Content-Length: 20, closes after 4 bytes) returns 400 and is not stored.
         host, port = "127.0.0.1", int(self.base.rsplit(":", 1)[1])
-        with socket.create_connection((host, port), timeout=5) as sock:
-            sock.sendall(f"POST /t-trunc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {tok}\r\n"
-                         f"Content-Length: 20\r\n\r\nhalf".encode())
-            sock.shutdown(socket.SHUT_WR)
-            raw_resp = sock.recv(4096).decode("utf-8", errors="ignore")
-        self.assertIn("400", raw_resp)
+        for raw_req in (
+            f"POST /t-trunc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {tok}\r\nContent-Length: 20\r\n\r\nhalf".encode(),
+            f"POST /t-trunc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {tok}\r\nContent-Length: +2\r\n\r\nhi".encode(),
+            f"POST /t-trunc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {tok}\r\nContent-Length: \xd9\xa2\r\n\r\nhi".encode("latin1", errors="ignore"),
+            f"POST /t-trunc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {tok}\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nhi".encode(),
+            f"POST /t-trunc HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {tok}\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\nhi".encode(),
+        ):
+            with socket.create_connection((host, port), timeout=5) as sock:
+                sock.sendall(raw_req)
+                sock.shutdown(socket.SHUT_WR)
+                raw_resp = sock.recv(4096).decode("utf-8", errors="ignore")
+            self.assertIn("400", raw_resp)
         self.assertEqual(self.messages("/t-trunc/json?poll=1&since=all", tok), [])
 
     def test_server_side_rate_limit_and_sanitized_storage_errors(self):
@@ -328,12 +335,20 @@ class RelayTest(unittest.TestCase):
         fs_store._config = lambda: reads.append(1) or config()
 
         h1, h2 = relay_main.sha256_hex("token-one-12345"), relay_main.sha256_hex("token-two-67890")
+        # A placeholder relay/config doc without token_sha256 is still unclaimed and can be claimed cleanly.
+        fs_store._client.docs["smoke_relay/config"] = {"note": "placeholder"}
         self.assertEqual(fs_store.verify_token(h1), "unclaimed")
         self.assertTrue(fs_store.claim(h1))
         tx_after_claim = fs_store._client.tx_count
         self.assertFalse(fs_store.claim(h2))
         self.assertEqual(fs_store._client.tx_count, tx_after_claim)
         self.assertEqual(fs_store.verify_token(h1), "ok")
+        # Another instance whose cached _hash is still None warms _hash immediately if claim() sees Firestore already claimed.
+        peer_store = relay_main.FirestoreStore(FakeFirestoreModule, prefix="smoke_", clock=lambda: self.now)
+        peer_store._client = fs_store._client
+        peer_store._hash, peer_store._hash_at = None, relay_main.time.monotonic()
+        self.assertFalse(peer_store.claim(h2))
+        self.assertEqual(peer_store.verify_token(h1), "ok")
         reads.clear()
         for _ in range(20):
             self.assertEqual(fs_store.verify_token(h2), "unauthorized")
@@ -354,16 +369,19 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(remaining_ids, [m4["id"]], (m1["id"], m3["id"]))
 
     def test_deploy_sh_lossless_redeploy_preserves_claim_secret(self):
+        bash_bin = shutil.which("bash") or (r"C:\Program Files\Git\bin\bash.exe" if os.name == "nt" and Path(r"C:\Program Files\Git\bin\bash.exe").exists() else None)
+        if not bash_bin:
+            self.skipTest("bash is not installed")
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             deploy_sh = tmp_path / "deploy.sh"
-            deploy_sh.write_text((PROJECT / "relay/deploy.sh").read_text(encoding="utf-8"), encoding="utf-8")
+            deploy_sh.write_text((PROJECT / "relay/deploy.sh").read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
             deploy_sh.chmod(0o755)
             fake_bin, gcloud_log, state_file = tmp_path / "bin", tmp_path / "gcloud.log", tmp_path / "deployed"
             fake_bin.mkdir()
             (fake_bin / "gcloud").write_text(
                 "#!/usr/bin/env bash\n"
-                f"echo \"$*\" >> {json.dumps(str(gcloud_log))}\n"
+                f"echo \"$*\" >> {json.dumps(gcloud_log.as_posix())}\n"
                 "case \"$*\" in\n"
                 "  'config get project --quiet') echo 'demo-proj' ;;\n"
                 "  'alpha run --help') exit 0 ;;\n"
@@ -372,20 +390,20 @@ class RelayTest(unittest.TestCase):
                 "  'firestore databases describe'*) echo 'NOT_FOUND: database does not exist' >&2; exit 1 ;;\n"
                 "  'run services describe'*)\n"
                 "    [ -z \"${SIMULATE_RUN_ERR:-}\" ] || { echo 'PERMISSION_DENIED: auth failed' >&2; exit 1; }\n"
-                f"    [ -f {json.dumps(str(state_file))} ] && echo 'https://family-relay.run.app' || {{ echo 'Cannot find service' >&2; exit 1; }} ;;\n"
-                f"  'alpha run deploy'*) touch {json.dumps(str(state_file))} ;;\n"
-                "esac\n", encoding="utf-8")
+                f"    [ -f {json.dumps(state_file.as_posix())} ] && echo 'https://family-relay.run.app' || {{ echo 'Cannot find service' >&2; exit 1; }} ;;\n"
+                f"  'alpha run deploy'*) touch {json.dumps(state_file.as_posix())} ;;\n"
+                "esac\n", encoding="utf-8", newline="\n")
             (fake_bin / "gcloud").chmod(0o755)
             (fake_bin / "python3").write_text(
-                f"#!/usr/bin/env bash\n[ \"${{1:-}} ${{2:-}}\" = '-m pip' ] && {{ mkdir -p vendor; exit 0; }}\nexec {json.dumps(sys.executable)} \"$@\"\n",
-                encoding="utf-8")
+                f"#!/usr/bin/env bash\n[ \"${{1:-}} ${{2:-}}\" = '-m pip' ] && {{ mkdir -p vendor; exit 0; }}\nexec {json.dumps(Path(sys.executable).as_posix())} \"$@\"\n",
+                encoding="utf-8", newline="\n")
             (fake_bin / "python3").chmod(0o755)
             base_env = {k: v for k, v in os.environ.items() if k != "CLAIM_SECRET"}
-            base_env["PATH"] = f"{fake_bin}:{base_env.get('PATH', '')}"
+            base_env["PATH"] = os.pathsep.join([str(fake_bin), str(Path(bash_bin).parent), base_env.get("PATH", "")])
 
             def run_deploy(**extra):
                 gcloud_log.write_text("", encoding="utf-8")
-                res = subprocess.run(["bash", str(deploy_sh)], env={**base_env, **extra}, capture_output=True, text=True)
+                res = subprocess.run([bash_bin, deploy_sh.as_posix()], env={**base_env, **extra}, capture_output=True, text=True)
                 return res, gcloud_log.read_text(encoding="utf-8")
 
             first, log1 = run_deploy()
@@ -406,6 +424,11 @@ class RelayTest(unittest.TestCase):
             self.assertNotEqual(third.returncode, 0)
             self.assertIn("PERMISSION_DENIED", third.stderr)
             self.assertNotIn("alpha run deploy", log3)
+
+            fourth, log4 = run_deploy(CLAIM_SECRET="bad,secret")
+            self.assertNotEqual(fourth.returncode, 0)
+            self.assertIn("must not contain commas", fourth.stderr)
+            self.assertNotIn("alpha run deploy", log4)
 
 
 if __name__ == "__main__":
