@@ -329,6 +329,8 @@ class RelayHandler(BaseHTTPRequestHandler):
         token = payload.get("token") if isinstance(payload, dict) else None
         if not isinstance(token, str) or not TOKEN_RE.fullmatch(token):
             return self._json(400, {"error": "invalid_token"})
+        if self.server.store.is_claimed():
+            return self._json(409, {"error": "already_claimed"})
         secret, given = self.server.claim_secret, payload.get("claim")
         if self.server.require_claim_secret and not secret:
             return self._json(503, {"error": "claim_disabled"})

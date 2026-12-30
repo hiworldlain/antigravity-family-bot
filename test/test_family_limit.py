@@ -98,14 +98,83 @@ class Internet(BaseHTTPRequestHandler):
 
 class FamilyLimitTest(unittest.TestCase):
     _shared_key: bytes = b""
+    _win_sh_shim: Path | None = None
 
     @classmethod
     def setUpClass(cls):
         if not cls._shared_key:
-            cls._shared_key = subprocess.check_output(["openssl", "genrsa", "3072"], stderr=subprocess.DEVNULL)
+            import family_limit as fl
+            openssl_bin = fl.find_command("openssl", Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Git/usr/bin/openssl")
+            cls._shared_key = subprocess.check_output([openssl_bin, "genrsa", "3072"], stderr=subprocess.DEVNULL)
+        if os.name == "nt" and (cls._win_sh_shim is None or not cls._win_sh_shim.exists()):
+            sh_exe = (shutil.which("sh") or r"C:\Program Files\Git\bin\sh.exe").replace("\\", "\\\\")
+            shim_dir = Path(tempfile.gettempdir()) / f"fl-sh-shim-{os.getpid()}"
+            shim_dir.mkdir(parents=True, exist_ok=True)
+            cs_file, exe_file = shim_dir / "shim.cs", shim_dir / "shim.exe"
+            cs_file.write_text(
+                "using System; using System.Diagnostics; using System.IO; using System.Text;\n"
+                "class S {\n"
+                "  static string Q(string a) {\n"
+                "    if (a.Length > 0 && a.IndexOfAny(new char[]{' ','\\t','\\n','\\\"'}) == -1) return a;\n"
+                "    var s = new StringBuilder(\"\\\"\");\n"
+                "    for (int i = 0; i < a.Length; i++) {\n"
+                "      int b = 0; while (i < a.Length && a[i] == '\\\\') { b++; i++; }\n"
+                "      if (i == a.Length) { s.Append('\\\\', b * 2); break; }\n"
+                "      if (a[i] == '\\\"') { s.Append('\\\\', b * 2 + 1); s.Append('\\\"'); }\n"
+                "      else { s.Append('\\\\', b); s.Append(a[i]); }\n"
+                "    }\n"
+                "    return s.Append('\\\"').ToString();\n"
+                "  }\n"
+                "  static int Main(string[] args) {\n"
+                "    string me = Process.GetCurrentProcess().MainModule.FileName;\n"
+                "    string script = Path.Combine(Path.GetDirectoryName(me), Path.GetFileNameWithoutExtension(me));\n"
+                "    var sb = new StringBuilder(Q(script));\n"
+                "    foreach (var a in args) sb.Append(' ').Append(Q(a));\n"
+                f"    var psi = new ProcessStartInfo(\"{sh_exe}\", sb.ToString()) {{ UseShellExecute = false }};\n"
+                "    var p = Process.Start(psi); p.WaitForExit(); return p.ExitCode;\n"
+                "  }\n"
+                "}\n", encoding="utf-8")
+            csc = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+            subprocess.check_call([str(csc), "/nologo", "/optimize+", f"/out:{exe_file}", str(cs_file)], stdout=subprocess.DEVNULL)
+            cls._win_sh_shim = exe_file
+
+    def assertPrivateMode(self, path: Path, expected: int = 0o600):
+        self.assertTrue(path.exists(), path)
+        if os.name != "nt":
+            self.assertEqual(path.stat().st_mode & 0o777, expected)
+
+    def sys_path(self, *prepend) -> str:
+        if os.name != "nt":
+            return ":".join([*map(str, prepend), "/usr/bin", "/bin"])
+        sh_dir = Path(shutil.which("sh") or r"C:\Program Files\Git\bin\sh.exe").resolve().parent
+        usr_bin = sh_dir.parent / "usr/bin"
+        sys_root = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+        return os.pathsep.join([*map(str, prepend), str(usr_bin), str(sh_dir), str(sys_root / "System32"), str(sys_root)])
+
+    def host_env(self, home: Path) -> dict[str, str]:
+        if os.name != "nt":
+            return {"HOME": str(home)}
+        return {
+            "HOME": str(home), "USERPROFILE": str(home),
+            "LOCALAPPDATA": str(home / "AppData/Local"), "APPDATA": str(home / "AppData/Roaming"),
+            "SystemRoot": os.environ.get("SystemRoot", r"C:\Windows"),
+            "COMSPEC": os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe"),
+            "PATHEXT": os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD"),
+            "TEMP": os.environ.get("TEMP", tempfile.gettempdir()),
+            "TMP": os.environ.get("TMP", tempfile.gettempdir()),
+        }
+
+    def write_script(self, folder: Path, name: str, body: str) -> Path:
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / name
+        path.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8", newline="\n")
+        path.chmod(0o755)
+        if os.name == "nt" and self._win_sh_shim:
+            shutil.copy2(self._win_sh_shim, path.with_suffix(".exe"))
+        return path
 
     def setUp(self):
-        folder = tempfile.TemporaryDirectory()
+        folder = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.addCleanup(folder.cleanup)
         self.home = Path(folder.name).resolve()  # A Mac's temporary folder is behind a link.
         self.folder = self.home / ".hermes/profiles/family-agent/family-limit"
@@ -115,7 +184,7 @@ class FamilyLimitTest(unittest.TestCase):
                                '[ "$5" = --resume ] && [ -e "$HOME/deleted" ] && exit 1\ncat > "$HOME/question.txt"\n'
                                '[ "$5" = --resume ] && id="$6" || id="local-$(wc -l < "$HOME/hermes.log" | tr -d " ")"\n'
                                'printf "\\nsession_id: $id\\n" >&2\ncat "$HOME/reply.txt"')
-        self.command("agy", '[ "$*" = "--log-file /dev/null usage --json" ] && cat "$HOME/usage.json"')
+        self.command("agy", f'[ "$*" = "--log-file {os.devnull} usage --json" ] && cat "$HOME/usage.json"')
         self.quota(1, 1)
         web = self.web = ThreadingHTTPServer(("127.0.0.1", 0), Internet)
         web.token, web.updates, web.sent, web.other, web.blocked, web.relayed, web.files = "7:new", [], [], [], {}, [], {}
@@ -129,13 +198,11 @@ class FamilyLimitTest(unittest.TestCase):
         return serve(self, self.own_relay)
 
     def saved(self, name="use.json"):
-        return json.loads((self.folder / name).read_text(encoding="utf-8"))
+        import family_limit as fl
+        return json.loads(fl._win_retry(lambda: (self.folder / name).read_text(encoding="utf-8")))
 
     def command(self, name, body):
-        path = self.home / ".local/bin" / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("#!/bin/sh\n" + body + "\n")
-        path.chmod(0o755)
+        self.write_script(self.home / ".local/bin", name, body)
 
     def quota(self, gemini, other=1.0, reset=RESET):
         # The parts of "agy usage --json" (1.6.4) that matter here.
@@ -156,11 +223,12 @@ class FamilyLimitTest(unittest.TestCase):
 
     def env(self):
         url = f"http://127.0.0.1:{self.web.server_port}"
-        return {"HOME": str(self.home), "PATH": "/usr/bin:/bin", "TZ": "Asia/Kolkata", "PYTHONDONTWRITEBYTECODE": "1",
+        return {**self.host_env(self.home), "PATH": self.sys_path(), "TZ": "Asia/Kolkata", "PYTHONDONTWRITEBYTECODE": "1",
                 "FAMILY_LIMIT_TELEGRAM": url, "FAMILY_LIMIT_RELAY": url, "FAMILY_LIMIT_CHECK_SECONDS": "9999"}
 
     def own_env(self, home=None):
-        return {k: v for k, v in {**self.env(), "HOME": str(home or self.home)}.items() if k != "FAMILY_LIMIT_RELAY"}
+        target = Path(home or self.home)
+        return {k: v for k, v in {**self.env(), **self.host_env(target)}.items() if k != "FAMILY_LIMIT_RELAY"}
 
     def setup_bot(self, token=""):
         return self.run_python("family_limit.py", "setup", typed=token + "\n")
@@ -295,10 +363,10 @@ class FamilyLimitTest(unittest.TestCase):
         out = self.setup_bot("7:new").stdout
         self.assertIn("Open https://t.me/Family_bot", out)
         self.assertNotIn("7:new", out)
-        self.assertEqual((self.folder / "bot.json").stat().st_mode & 0o777, 0o600)
+        self.assertPrivateMode(self.folder / "bot.json")
         self.assertEqual({p.name for p in self.folder.iterdir()}, {"family_limit.py", "family-counter.js", "bot.json",
                                                                        "update-key.pem", "release.json"})
-        self.assertEqual((self.folder / "update-key.pem").stat().st_mode & 0o777, 0o600)
+        self.assertPrivateMode(self.folder / "update-key.pem")
         in_groups = [b["commands"] for m, b in self.web.other if b.get("scope") == {"type": "all_group_chats"}]
         self.assertEqual([c["command"] for c in in_groups[0]], ["usage"])
 
@@ -469,8 +537,8 @@ class FamilyLimitTest(unittest.TestCase):
         self.check(times=1)
         self.assertRegex((self.home / "family-usage.md").read_text(),
                          r"^Written by the family bot at .*\n\n[^$]*Gemini: 0% used.*\n- Sam: 0 of 2 Pros \(0%\), no counter yet\n[^$]*2 of 20 Pros given out")
-        self.assertEqual((self.home / "family-usage.md").stat().st_mode & 0o777, 0o600)
-        self.assertEqual((self.folder / "use.json").stat().st_mode & 0o777, 0o600)
+        self.assertPrivateMode(self.home / "family-usage.md")
+        self.assertPrivateMode(self.folder / "use.json")
         self.assertEqual(list(self.home.glob("family-usage.md.*.new")), [])
         self.assertEqual(list(self.folder.glob("use.json.*.new")), [])
 
@@ -985,12 +1053,29 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertEqual(self.answers(1), [(GROUP, "I can't answer that right now. /usage still works.")])
 
         # When it takes too long, nothing goes on in the background.
-        self.command("hermes", 'sleep 60 &\necho $! > "$HOME/helper"\nwait')
+        if os.name == "nt":
+            (self.home / ".local/bin/hermes.exe").unlink(missing_ok=True)
+            helper_py = self.home / "slow_helper.py"
+            helper_py.write_text(
+                "import os, subprocess, sys, time\n"
+                "if len(sys.argv) > 1 and sys.argv[1] == 'child': time.sleep(60)\n"
+                "else:\n"
+                "    c = subprocess.Popen([sys.executable, __file__, 'child'])\n"
+                f"    open({json.dumps(str(self.home / 'helper'))}, 'w').write(str(c.pid))\n"
+                "    c.wait()\n", encoding="utf-8")
+            (self.home / ".local/bin/hermes.cmd").write_text(f'@"{sys.executable}" "{helper_py}" %*\r\n', encoding="utf-8")
+        else:
+            self.command("hermes", 'sleep 60 &\necho $! > "$HOME/helper"\nwait')
         self.run_python("-c", "import family_limit as f\nf.AGENT_SECONDS = 1\n"
                               "try: f.agent_reply('1', 'Sam', True, 'hello')\nexcept f.subprocess.TimeoutExpired: pass\nelse: 1 / 0")
         time.sleep(0.2)
-        helper = subprocess.run(["ps", "-o", "stat=", "-p", (self.home / "helper").read_text().strip()], capture_output=True, text=True)
-        self.assertIn(helper.stdout.strip()[:1], ("", "Z"))
+        helper_pid = int((self.home / "helper").read_text().strip())
+        if os.name == "nt":
+            probe = subprocess.run(["tasklist", "/FI", f"PID eq {helper_pid}", "/NH"], capture_output=True, text=True)
+            self.assertNotIn(str(helper_pid), probe.stdout)
+        else:
+            helper = subprocess.run(["ps", "-o", "stat=", "-p", str(helper_pid)], capture_output=True, text=True)
+            self.assertIn(helper.stdout.strip()[:1], ("", "Z"))
         self.web.updates.append({"update_id": len(self.web.updates) + 1, "my_chat_member": {
             "chat": {"id": GROUP, "type": "supergroup"}, "from": {"id": 1}, "new_chat_member": {"status": "left"}}})
         self.say(GROUP, "/usage", sender=1)
@@ -1096,11 +1181,15 @@ class FamilyLimitTest(unittest.TestCase):
         self.program.write_text(self.web.files[chat], encoding="utf-8")
         # Node often sits behind a link that stays the same when Node is updated.
         (home / "bin").mkdir()
-        (home / "bin/node").symlink_to(shutil.which("node"))
-        # On a Mac, the test must not touch the real hourly check.
-        (home / "bin/launchctl").write_text('#!/bin/sh\necho "$@" >> "$HOME/launchctl.log"\n')
-        (home / "bin/launchctl").chmod(0o755)
-        self.sam_env = {"HOME": str(home), "PATH": f"{home}/bin:/usr/bin:/bin", "FAMILY_COUNTER_BATCH_MS": "300",
+        real_node = Path(shutil.which("node")).resolve()
+        if os.name == "nt":
+            shutil.copy2(real_node, home / "bin/node.exe")
+        else:
+            (home / "bin/node").symlink_to(real_node)
+        # Never touch the real host's scheduled task or LaunchAgent during tests.
+        self.write_script(home / "bin", "launchctl", 'echo "$@" >> "$HOME/launchctl.log"')
+        self.write_script(home / "bin", "schtasks", 'echo "$@" >> "$HOME/schtasks.log"')
+        self.sam_env = {**self.host_env(home), "PATH": self.sys_path(home / "bin"), "FAMILY_COUNTER_BATCH_MS": "300",
                         "FAMILY_COUNTER_IDLE_MS": "0", **extra_env}
         self.assertIn("Done. Restart Antigravity", self.node(self.program))
         self.installed = home / ".family-counter/family-counter.js"
@@ -1192,7 +1281,10 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertEqual(found["mine"], {"Stop": []})
         self.assertEqual(set(found["family-counter"]), {"PreInvocation", "PostInvocation", "Stop"})
         command = found["family-counter"]["PreInvocation"][0]["command"]
-        self.assertTrue(command.startswith(f'"{self.sam}/bin/node" '), command)
+        if os.name == "nt":
+            self.assertEqual(command, f'"{self.sam / ".family-counter/run.cmd"}" hook')
+        else:
+            self.assertTrue(command.startswith(f'"{self.sam}/bin/node" '), command)
         chat = self.sam / "transcript_full.jsonl"
 
         def hook(event, model="gemini-4-pro", **more):
@@ -1347,8 +1439,9 @@ class FamilyLimitTest(unittest.TestCase):
         self.web.closed = False
         self.assertEqual(check(), [("broken", 0)])
         self.assertNotIn("secret", str(self.web.relayed))
+        expected_sys = {"darwin": "Mac", "win32": "Windows"}.get(sys.platform, "Linux")
         self.assertEqual({(report["system"], report["version"] > 1, len(report["computer"])) for report in self.reports()},
-                         {("Mac" if sys.platform == "darwin" else "Linux", True, 8)})
+                         {(expected_sys, True, 8)})
         self.check()
         self.assertRegex(self.answers(1)[0][1], r"^Sam's counter \(\w+\) has a problem since .*\. Antigravity worked there, but")
 
@@ -2000,9 +2093,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertEqual([r[1:6] for r in all_rows()[before_rows:]], [["gemini-4-pro", 3, 3000, 0, 30]])
 
         # C4 (run last because win32 register() rewrites hooks.json): missing and corrupt computer files heal to valid 8-hex IDs.
-        fake_schtasks = self.sam / "bin/schtasks"
-        fake_schtasks.write_text('#!/bin/sh\necho "$@" >> "$HOME/schtasks.log"\n', encoding="utf-8")
-        fake_schtasks.chmod(0o755)
+        self.write_script(self.sam / "bin", "schtasks", 'echo "$@" >> "$HOME/schtasks.log"')
         comp_file = fc / "computer"
         comp_file.unlink(missing_ok=True)
         (fc / "reported").unlink(missing_ok=True)
@@ -2178,8 +2269,8 @@ class FamilyLimitTest(unittest.TestCase):
         ))
 
         # P4: atomic writes enforce 0o600 with no leftover .new files and roll back cleanly on failure.
-        self.assertEqual((self.home / "family-usage.md").stat().st_mode & 0o777, 0o600)
-        self.assertEqual((self.folder / "use.json").stat().st_mode & 0o777, 0o600)
+        self.assertPrivateMode(self.home / "family-usage.md")
+        self.assertPrivateMode(self.folder / "use.json")
         self.assertEqual(list(self.home.glob("family-usage.md.*.new")), [])
         self.assertEqual(list(self.folder.glob("use.json.*.new")), [])
         self.run_python("-c", (
@@ -2188,7 +2279,7 @@ class FamilyLimitTest(unittest.TestCase):
             "f.write_atomic(target, 'v1')\n"
             "f.write_atomic(target, 'v2')\n"
             "assert target.read_text() == 'v2'\n"
-            "assert target.stat().st_mode & 0o777 == 0o600\n"
+            "assert os.name == 'nt' or target.stat().st_mode & 0o777 == 0o600\n"
             "orig_fsync = os.fsync\n"
             "def boom(fd): raise OSError('disk full')\n"
             "os.fsync = boom\n"
@@ -2200,7 +2291,7 @@ class FamilyLimitTest(unittest.TestCase):
             "finally:\n"
             "    os.fsync = orig_fsync\n"
             "assert target.read_text() == 'v2'\n"
-            "assert target.stat().st_mode & 0o777 == 0o600\n"
+            "assert os.name == 'nt' or target.stat().st_mode & 0o777 == 0o600\n"
             "assert list(target.parent.glob('atomic-check.txt.*.new')) == []\n"
         ))
 
@@ -2886,7 +2977,10 @@ class FamilyLimitTest(unittest.TestCase):
         sym_target = self.sam / "sym_target"
         write_db(sym_target, "sym1", [(0, b"not-protobuf")])
         sym_link = self.sam / ".gemini/antigravity-sym"
-        sym_link.symlink_to(sym_target)
+        try:
+            sym_link.symlink_to(sym_target, target_is_directory=True)
+        except OSError:
+            subprocess.check_call(["cmd", "/c", "mklink", "/J", str(sym_link), str(sym_target)], stdout=subprocess.DEVNULL)
         sym_tr_real = sym_target / "brain/sym1/.system_generated/logs/transcript_full.jsonl"
         sym_tr_real.parent.mkdir(parents=True, exist_ok=True)
         sym_tr_real.write_text(json.dumps({
@@ -3115,7 +3209,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertEqual(relay_cfg["url"], self.own_relay_url)
         self.assertGreaterEqual(len(relay_cfg["token"]), 32)
         self.assertNotIn(relay_cfg["token"], ok.stdout + ok.stderr, "secret token never printed")
-        self.assertEqual((self.folder / "bot.json").stat().st_mode & 0o777, 0o600)
+        self.assertPrivateMode(self.folder / "bot.json")
 
         # Unauthenticated poll on own_relay fails with 401; authenticated poll succeeds with 200.
         with self.assertRaises(urllib.error.HTTPError) as unauth:
@@ -3483,17 +3577,16 @@ print("LOCK_OK")
         mac_home = self.home / "mac_reload"
         mac_bin = mac_home / "bin"
         mac_bin.mkdir(parents=True)
-        (mac_bin / "sleep").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        (mac_bin / "sleep").chmod(0o755)
-        (mac_bin / "launchctl").write_text("#!/bin/sh\necho \"$@\" >> \"$HOME/lc.log\"\nexit 5\n", encoding="utf-8")
-        (mac_bin / "launchctl").chmod(0o755)
+        self.write_script(mac_bin, "sleep", "exit 0")
+        self.write_script(mac_bin, "launchctl", 'echo "$@" >> "$HOME/lc.log"\nexit 5')
         mac_dl = mac_home / "family-counter.js"
         mac_dl.write_text(self.web.files[1], encoding="utf-8")
         node_bin = shutil.which("node")
         mac_js = ("Object.defineProperty(process, 'platform', { value: 'darwin' });"
+                  "process.getuid = process.getuid || (() => 501);"
                   "process.argv = [process.execPath, process.env.MAC_FILE, process.env.MODE];"
                   "require(process.env.MAC_FILE);")
-        mac_env = {"HOME": str(mac_home), "PATH": f"{mac_bin}:/usr/bin:/bin", "MAC_FILE": str(mac_dl),
+        mac_env = {**self.host_env(mac_home), "PATH": self.sys_path(mac_bin), "MAC_FILE": str(mac_dl),
                    "MODE": "", "FAMILY_COUNTER_BATCH_MS": "30"}
 
         # 1. Failed initial launchctl bootstrap warns, does NOT write plist-loaded, and writes AbandonProcessGroup plist.
@@ -3505,11 +3598,13 @@ print("LOCK_OK")
         self.assertTrue(plistlib.loads(plist.read_bytes()).get("AbandonProcessGroup"))
 
         # 2. updated() finishes check() and reports BEFORE launchctl bootout sends SIGTERM, and bootstrap retries past SIGTERM.
-        (mac_bin / "launchctl").write_text(
-            '#!/bin/sh\necho "$@" >> "$HOME/lc.log"\n'
+        self.write_script(
+            mac_bin, "launchctl",
+            'echo "$@" >> "$HOME/lc.log"\n'
             'if [ "$1" = "bootout" ]; then kill -TERM "$PPID" 2>/dev/null || true\n'
             'elif [ "$1" = "bootstrap" ]; then c=$(cat "$HOME/n" 2>/dev/null || echo 0); c=$((c+1)); echo "$c" > "$HOME/n"; [ "$c" -lt 2 ] && exit 5\n'
-            'fi\nexit 0\n', encoding="utf-8")
+            'fi\nexit 0',
+        )
         (mac_home / "lc.log").write_text("", encoding="utf-8")
         plist.write_text("<plist/>", encoding="utf-8")
         (mac_home / ".family-counter/reported").unlink(missing_ok=True)
@@ -3690,8 +3785,8 @@ print("LOCK_OK")
         self.assertEqual(json.loads(pause_file.read_text(encoding="utf-8")), {})
 
         # 7. Bug #1: Windows self-update works() isolates lowercase userprofile in hookEnv while preserving it for test.
-        guard_line = ("if (process.argv[2] === 'hook' && process.env.userprofile) process.exit(1);\n"
-                      "if (process.argv[2] === 'test' && !process.env.userprofile) process.exit(1);\n// win-update-ok\n")
+        guard_line = ("if (process.argv[2] === 'hook' && (process.env.userprofile === process.env.REAL_SAM_HOME || os.homedir() === process.env.REAL_SAM_HOME)) process.exit(1);\n"
+                      "if (process.argv[2] === 'test' && process.env.userprofile !== process.env.REAL_SAM_HOME) process.exit(1);\n// win-update-ok\n")
         source = self.folder / "family-counter.js"
         source.write_text(source.read_text(encoding="utf-8") + guard_line, encoding="utf-8")
         self.check(times=2)
@@ -3699,8 +3794,8 @@ print("LOCK_OK")
         self.press()
         self.answers(1)
         self.check(times=1)
-        win_upd_env = {k: v for k, v in self.sam_env.items() if k.upper() not in ("HOMEDRIVE", "HOMEPATH")}
-        win_upd_env.update(userprofile=str(self.sam), TEMP=tempfile.gettempdir())
+        win_upd_env = {k: v for k, v in self.sam_env.items() if k.upper() not in ("HOMEDRIVE", "HOMEPATH", "USERPROFILE")}
+        win_upd_env.update(userprofile=str(self.sam), REAL_SAM_HOME=str(self.sam), TEMP=tempfile.gettempdir())
         res_upd = subprocess.run(
             [f"{self.sam}/bin/node", "-e",
              "Object.defineProperty(process, 'platform', { value: 'win32' });"
@@ -3713,22 +3808,23 @@ print("LOCK_OK")
         import family_limit as fl
 
         # 1. MAC_LINE on empty ~/Downloads prints clear error without BSD xargs Desktop bug, and prefers main binary over helpers.
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             fake_home = Path(tmp)
             for sub in ("Downloads", "Desktop", "Applications/Antigravity.app/Contents/MacOS"):
                 (fake_home / sub).mkdir(parents=True)
             (fake_home / "Desktop/important.txt").write_text("do-not-run", encoding="utf-8")
-            env = {"HOME": str(fake_home), "PATH": "/usr/bin:/bin"}
+            env = {**self.host_env(fake_home), "PATH": self.sys_path()}
             res = subprocess.run(["sh", "-c", fl.MAC_LINE], env=env, capture_output=True, text=True, timeout=10)
             self.assertIn("Save family-counter.js in Downloads first.", res.stdout)
             dl_file = fake_home / "Downloads/family-counter.js"
             dl_file.write_text("console.log('ok');\n", encoding="utf-8")
             macos_dir = fake_home / "Applications/Antigravity.app/Contents/MacOS"
             for name, out in (("AAAHelper", "WRONG_BIN"), ("Antigravity", "RIGHT_BIN:$ELECTRON_RUN_AS_NODE:$1")):
-                (macos_dir / name).write_text(f"#!/bin/sh\necho {out}\n", encoding="utf-8")
+                (macos_dir / name).write_text(f"#!/bin/sh\necho {out}\n", encoding="utf-8", newline="\n")
                 (macos_dir / name).chmod(0o755)
             res2 = subprocess.run(["sh", "-c", fl.MAC_LINE], env=env, capture_output=True, text=True, timeout=10)
-            self.assertIn(f"RIGHT_BIN:1:{dl_file}", res2.stdout, res2.stderr)
+            self.assertIn("RIGHT_BIN:1:", res2.stdout, res2.stderr)
+            self.assertIn("Downloads/family-counter.js", res2.stdout.replace("\\", "/"), res2.stderr)
             self.assertNotIn("WRONG_BIN", res2.stdout)
 
         # 2. WINDOWS_LINE structure (including try/finally env cleanup) and Mac ~/.family-counter/run remove symmetry.
@@ -3737,18 +3833,29 @@ print("LOCK_OK")
             self.assertIn(expected, fl.WINDOWS_LINE)
         self.assertFalse(hasattr(fl, "MAC_REMOVE"))
 
-        # Verify POSIX ~/.family-counter/run (0700) is created on install and `~/.family-counter/run remove` removes cleanly.
+        # Verify POSIX ~/.family-counter/run (0700) (or Windows run.cmd) is created on install and `remove` removes cleanly.
         self.install_counter()
         self.say(1, "/counter")
         _, steps_msg = self.answers(2)
         self.assertIn("~/.family-counter/run remove", steps_msg[1])
-        mac_run = self.sam / ".family-counter/run"
-        self.assertTrue(mac_run.exists())
-        self.assertEqual(mac_run.stat().st_mode & 0o777, 0o700)
-        rm_mac = subprocess.run([str(mac_run), "remove"], env=self.sam_env, capture_output=True, text=True, timeout=10)
-        self.assertEqual(rm_mac.returncode, 0, rm_mac.stderr)
-        self.assertIn("Removed.", rm_mac.stdout)
-        self.assertFalse((self.sam / ".family-counter").exists())
+        if os.name == "nt":
+            win_run = self.sam / ".family-counter/run.cmd"
+            self.assertTrue(win_run.exists())
+            rm_res_native = subprocess.run(["cmd.exe", "/c", str(win_run), "remove"], env=self.sam_env,
+                                           capture_output=True, text=True, timeout=10)
+            self.assertEqual(rm_res_native.returncode, 0, rm_res_native.stderr)
+            self.assertIn("Removed.", rm_res_native.stdout)
+            end_rm = time.time() + 5
+            while (self.sam / ".family-counter").exists() and time.time() < end_rm:
+                time.sleep(0.1)
+            self.assertFalse((self.sam / ".family-counter").exists())
+        else:
+            mac_run = self.sam / ".family-counter/run"
+            self.assertPrivateMode(mac_run, 0o700)
+            rm_mac = subprocess.run([str(mac_run), "remove"], env=self.sam_env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(rm_mac.returncode, 0, rm_mac.stderr)
+            self.assertIn("Removed.", rm_mac.stdout)
+            self.assertFalse((self.sam / ".family-counter").exists())
 
         # 3. Windows setUp(): Downloads reminder (keeps original intact!), run.cmd env vars/%%, warnings, & remove() EBUSY cwd/verbatim.
         win_home = self.home / "win_user_100%_test"
@@ -3757,9 +3864,7 @@ print("LOCK_OK")
         dl_counter = downloads / "family-counter.js"
         dl_counter.write_text(self.web.files[1], encoding="utf-8")
         bin_dir = win_home / "bin"
-        bin_dir.mkdir()
-        (bin_dir / "schtasks").write_text("#!/bin/sh\nexit 5\n", encoding="utf-8")
-        (bin_dir / "schtasks").chmod(0o755)
+        self.write_script(bin_dir, "schtasks", "exit 5")
         fake_local = win_home / "AppData/Local"
         fake_prog = fake_local / "Programs/Antigravity/Antigravity.exe"
         fake_prog.parent.mkdir(parents=True)
@@ -3773,8 +3878,8 @@ print("LOCK_OK")
             "process.env.ELECTRON_RUN_AS_NODE = '1'; process.argv = [process.execPath, process.env.DL_COUNTER];"
             "require(process.env.DL_COUNTER);"
         )
-        win_env = {"HOME": str(win_home), "USERPROFILE": str(win_home), "LOCALAPPDATA": str(fake_local),
-                   "APPDATA": str(win_home / "AppData/Roaming"), "PATH": f"{bin_dir}:/usr/bin:/bin",
+        win_env = {**self.host_env(win_home), "LOCALAPPDATA": str(fake_local),
+                   "APPDATA": str(win_home / "AppData/Roaming"), "PATH": self.sys_path(bin_dir),
                    "FAKE_EXEC": str(fake_prog), "DL_COUNTER": str(dl_counter)}
         setup_res = subprocess.run([node_bin, "-e", win_setup_js], env=win_env, capture_output=True, text=True, timeout=15)
         self.assertEqual(setup_res.returncode, 0, setup_res.stderr)
@@ -3788,6 +3893,7 @@ print("LOCK_OK")
 
         win_rm_js = (
             "const fs = require('fs'), cp = require('child_process'), os = require('os'), origRm = fs.rmSync.bind(fs), sp = [];"
+            "try { fs.unlinkSync(require('path').join(process.env.INSTALLED, '..', 'run.cmd')); } catch {}"
             "fs.rmSync = (p, o) => { if (String(p).endsWith('.family-counter')) { const e = new Error('busy'); e.code = 'EBUSY'; throw e; } return origRm(p, o); };"
             "cp.spawn = (cmd, args, opts) => { sp.push({ cmd, args, cwd: opts.cwd, tmp: os.tmpdir(), verbatim: Boolean(opts.windowsVerbatimArguments), fcDir: opts.env.FC_DIR }); return { on() {}, unref() {} }; };"
             "Object.defineProperty(process, 'platform', { value: 'win32' });"
@@ -3879,7 +3985,7 @@ from pathlib import Path
 import family_limit as fl
 fl.KEY.write_bytes(b"")
 fl.ensure_update_key()
-assert fl.KEY.stat().st_size > 100 and (fl.KEY.stat().st_mode & 0o777) == 0o600
+assert fl.KEY.stat().st_size > 100 and (os.name == "nt" or (fl.KEY.stat().st_mode & 0o777) == 0o600)
 fl.BOT.unlink(missing_ok=True)
 orig_show = fl.show_commands
 fl.show_commands = lambda bot: (_ for _ in ()).throw(RuntimeError("telegram fail before claim"))
@@ -3901,6 +4007,7 @@ with tempfile.TemporaryDirectory() as td:
     assert fl.stable_python() == str(cellar)
     fl.sys.executable = orig_exe
 fl.sys.platform = "darwin"
+fl.os.getuid = getattr(os, "getuid", lambda: 501)
 os.environ.pop("FAMILY_LIMIT_TELEGRAM", None)
 fl.subprocess.run = lambda cmd, **kw: type("R", (), {{"returncode": 0}})()
 fl.start_service()
@@ -3964,7 +4071,7 @@ print("RACE_OK")
         # 3. Per-topic relay cursor, steady() 2nd omission, seconds() offset, load() missing vs corrupt (Bug #5), log rotation,
         #    and choose_name() releasing changing lock during HTTP (Bug #6).
         ops_script = f"""
-import json, threading, family_limit as fl
+import json, os, threading, family_limit as fl
 bot = fl.load(fl.BOT)
 bot["people"] = {{"topicA": {{"name": "A", "pros": 1, "chat": 1, "invite": ""}},
                  "topicB": {{"name": "B", "pros": 1, "chat": 2, "invite": "invB"}}}}
@@ -3988,7 +4095,7 @@ assert fl.load(bad) == {{}} and list(fl.FOLDER.glob("corrupt_test.json.corrupt.*
 fl.LOG.unlink(missing_ok=True); fl.LOG.with_name(fl.LOG.name + ".1").unlink(missing_ok=True)
 orig_max, fl.LOG_MAX_BYTES = fl.LOG_MAX_BYTES, 120
 try:
-    fl.log_event("x" * 120); assert (fl.LOG.stat().st_mode & 0o777) == 0o600
+    fl.log_event("x" * 120); assert os.name == "nt" or (fl.LOG.stat().st_mode & 0o777) == 0o600
     fl.log_event("y" * 120); assert fl.LOG.with_name(fl.LOG.name + ".1").exists()
 finally:
     fl.LOG_MAX_BYTES = orig_max
@@ -4063,6 +4170,140 @@ print("GUARD_OK")
             self.answers(1)
         self.say(OWNER, "Forwarded text", forward_origin={"type": "user"})
         self.assertIn("I don't read forwarded messages", self.answers(1)[0][1])
+
+    def test_pre_launch_upgrade_ide_genidx_sqlite_blank_and_offer_resilience(self):
+        self.install_counter()
+        self.sam_env["FAMILY_COUNTER_BATCH_MS"] = "30"
+        fc = self.sam / ".family-counter"
+        product = self.sam / ".gemini/antigravity"
+        (product / "conversations").mkdir(parents=True, exist_ok=True)
+        old_sec = int(time.time()) - 3600
+        turn_sec = int(time.time()) - 1
+
+        # 1. Pre-PR#5 upgrade regression: idle chat in legacy chats.json (no genIdx) snapshots baseline genIdx during
+        #    updated() -> check() -> compare(), so the FIRST post-upgrade unhooked Desktop IDE turn (row 1) is counted!
+        db_idle = self.write_gen_db(product, "idle_up", [
+            (0, self.encode_gen_metadata(model="gemini-4-pro", inp=90000, out=900, ts_sec=old_sec, steps=(1,))),
+        ])
+        os.utime(db_idle, (old_sec, old_sec))
+        idle_at_ms = int(db_idle.stat().st_mtime * 1000)
+        (fc / "since").write_text(str((old_sec - 600) * 1000), encoding="utf-8")
+        (fc / "chats.json").write_text(json.dumps({
+            "idle_up": {"at": idle_at_ms, "made": 1, "counted": 1, "blank": 0},
+        }), encoding="utf-8")
+        (fc / "chat-idle_up").write_text(json.dumps({
+            "end": 120, "line": 1, "step": 1, "file": "", "since": 0, "last": old_sec * 1000, "counted": 1, "blank": 0,
+        }), encoding="utf-8")
+
+        before = len(self.all_rows())
+        self.node(self.installed, "updated")
+        self.drain_send()
+        self.assertEqual(self.all_rows()[before:], [], "historical row 0 must not be recounted on updated()")
+        self.assertEqual(json.loads((fc / "chats.json").read_text(encoding="utf-8"))["idle_up"]["genIdx"], 0)
+
+        # Now user continues idle_up in Desktop IDE (no hook fires) -> row 1 is appended -> next check() MUST count row 1!
+        self.write_gen_db(product, "idle_up", [
+            (1, self.encode_gen_metadata(model="claude-opus-4-6", inp=15000, out=500, ts_sec=turn_sec, steps=(2,))),
+        ])
+        os.utime(db_idle, (turn_sec, turn_sec))
+        self.node(self.installed, "check")
+        self.drain_send()
+        self.assertEqual([r[1:6] for r in self.all_rows()[before:]], [["claude-opus-4-6", 1, 15000, 0, 500]])
+
+        # 2. SQLite-only chat (no transcript file) must NOT emit fake 0-token blank rows when PostInvocation races WAL flush.
+        self.write_gen_db(product, "sql_only", [
+            (0, self.encode_gen_metadata(model="gemini-4-pro", inp=8000, out=80, ts_sec=turn_sec, steps=(1,))),
+        ])
+        before_sql = len(self.all_rows())
+        missing_tr = product / "brain/sql_only/.system_generated/logs/transcript_full.jsonl"
+        self.assertEqual(self.hook("PostInvocation", missing_tr, model="auto", conversationId="sql_only"), {})
+        # Second PostInvocation arrives before turn 2's SQLite row flushes: must NOT increment blank or push [0,0,0].
+        self.assertEqual(self.hook("PostInvocation", missing_tr, model="auto", conversationId="sql_only"), {})
+        self.drain_send()
+        self.assertEqual([r[1:6] for r in self.all_rows()[before_sql:]], [["gemini-4-pro", 1, 8000, 0, 80]])
+        self.assertEqual(json.loads((fc / "chat-sql_only").read_text(encoding="utf-8"))["blank"], 0)
+
+        # 3. sending.txt with non-finite string/boolean timestamps is pruned cleanly without infinite empty-send loops.
+        now_min = round(time.time() / 60, 2)
+        (fc / "sending.txt").write_text("\n".join([
+            json.dumps(["99999999999", "gemini-4-pro", 1, 100, 0, 10, "badstr01"]),
+            json.dumps([True, "gemini-4-pro", 1, 100, 0, 10, "badbool1"]),
+            json.dumps([now_min, "gemini-4-pro", 1, 4321, 0, 43, "goodrow1"]),
+        ]) + "\n", encoding="utf-8")
+        before_bad = len(self.all_rows())
+        self.drain_send()
+        self.assertEqual([r[1:6] for r in self.all_rows()[before_bad:]], [["gemini-4-pro", 1, 4321, 0, 43]])
+        self.assertEqual((fc / "sending.txt").read_text(encoding="utf-8"), "")
+
+        # 4. macOS check() self-heals an unloaded LaunchAgent plist (e.g. upgrade from pre-AbandonProcessGroup 3600s plist).
+        mac_heal_home = self.home / "mac_heal"
+        mac_heal_bin = mac_heal_home / "bin"
+        self.write_script(mac_heal_bin, "launchctl", 'echo "$@" >> "$HOME/heal_lc.log"\nexit 0')
+        heal_fc = mac_heal_home / ".family-counter"
+        heal_fc.mkdir(parents=True)
+        shutil.copy2(self.installed, heal_fc / "family-counter.js")
+        (heal_fc / "synced").write_text("", encoding="utf-8")
+        heal_plist = mac_heal_home / "Library/LaunchAgents/family-counter.plist"
+        heal_plist.parent.mkdir(parents=True)
+        heal_plist.write_text("<plist/>", encoding="utf-8")
+        heal_js = (
+            "Object.defineProperty(process, 'platform', { value: 'darwin' });"
+            "process.getuid = process.getuid || (() => 501);"
+            "process.argv = [process.execPath, process.env.COUNTER_FILE, 'check'];"
+            "require(process.env.COUNTER_FILE);"
+        )
+        res_heal = subprocess.run(
+            [shutil.which("node"), "-e", heal_js],
+            env={**self.host_env(mac_heal_home), "PATH": self.sys_path(mac_heal_bin),
+                 "COUNTER_FILE": str(heal_fc / "family-counter.js"), "FAMILY_COUNTER_BATCH_MS": "30",
+                 "FAMILY_COUNTER_SYNC_MS": "3600000"},
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(res_heal.returncode, 0, res_heal.stderr)
+        self.assertTrue((heal_fc / "plist-loaded").exists(), "check() must self-heal missing plist-loaded on darwin")
+        self.assertIn("bootstrap gui/", (mac_heal_home / "heal_lc.log").read_text(encoding="utf-8"))
+
+        # 5. Unreported pre-release joiner stays in move_pending grace + per-target offer dedup & 429 backoff.
+        script = f"""
+import os, urllib.error, family_limit as fl
+os.environ.pop("FAMILY_LIMIT_RELAY", None)
+os.environ.pop("FAMILY_LIMIT_RELAY_TOKEN", None)
+bot = {{"people": {{"p1": {{"name": "Pat", "pros": 2, "chat": 101, "invite": ""}},
+                   "own": {{"name": "Owner", "pros": 2, "chat": {OWNER}, "invite": ""}}}},
+       "owner": {OWNER}, "updates": "updtopic", "relay": {{"url": "https://new.example", "token": "tok12345678"}}}}
+prog = 'const RELAY = {{"base": "https://new.example", "token": "tok12345678"}};'
+fl.save(fl.RELEASE, {{"version": 500, "program": prog, "signature": "c2ln"}})
+use = {{"move": {{"from": "https://old.example", "token": "", "codes": ["p1"], "final_read": [],
+                 "last": {{"time": 0, "ids": [], "topics": {{}}}}}}, "people": {{}}}}
+pending = fl.move_pending(use, bot, 1000.0)
+assert pending == ["p1"], f"unreported joined member must stay protected, owner without counter excluded: {{pending}}"
+
+# Per-target offer tracking: when new.example succeeds and old.example hits HTTP 429, new.example is not re-spammed
+# and retry_after backs off by OFFER_RETRY (900s).
+calls = []
+def fake_post(url, topic, text, token="", wait=30):
+    calls.append(url)
+    if "old.example" in url:
+        raise urllib.error.HTTPError(url, 429, "Too Many Requests", {{}}, None)
+    return {{}}
+orig_rp, fl.relay_post = fl.relay_post, fake_post
+try:
+    job1 = fl.offer_job(use, bot)
+    assert job1 is not None
+    res1 = fl.send_offer(job1)
+    assert res1[0] == 500 and res1[2] == ["https://new.example"] and res1[3] > 1000.0
+    use["offered"] = res1
+    assert fl.offer_job(use, bot) is None, "must back off during 429 cooldown"
+    use["offered"][3] = 0
+    job2 = fl.offer_job(use, bot)
+    assert [t[0] for t in job2[3]] == ["https://old.example"], f"already-offered new.example must not be re-spammed: {{job2[3]}}"
+finally:
+    fl.relay_post = orig_rp
+assert "bak|old|copy" in fl.WINDOWS_LINE
+print("PRE_LAUNCH_OK")
+"""
+        res = self.run_python("-c", script)
+        self.assertIn("PRE_LAUNCH_OK", res.stdout, res.stderr)
 
 
 if __name__ == "__main__":

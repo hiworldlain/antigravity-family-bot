@@ -87,6 +87,7 @@ GROUP_CONTEXT_TTL = 2 * 3600  # Seconds (2 hours) before buffered group messages
 GROUP_CONTEXT_CHARS = 500  # Max characters kept per buffered or quoted message.
 MODELS = 20  # Different models of one person in a week that get a line of their own.
 AGAIN = DAY / 4  # Seconds between two copies of a pause or an update, because the relay forgets after 12 hours.
+OFFER_RETRY = 900  # Seconds (15 min) before retrying an update offer after an HTTP 429 rate limit.
 CACHED, OUTPUT = 0.1, 6  # What these tokens cost next to an input token, as in Google's prices for Gemini Pro.
 UNMEASURED = 10000  # The tokens of a request without numbers.
 LEARNED = 0.01  # The part of the plan that a model must have used before its learned cost counts.
@@ -147,13 +148,25 @@ def ensure_private_dir(folder):
             os.chmod(folder, 0o700)
 
 
+def _win_retry(fn):
+    for attempt in range(6):
+        try:
+            return fn()
+        except PermissionError:
+            if os.name != "nt" or attempt == 5:
+                raise
+            time.sleep(0.015 * (attempt + 1))
+
+
 def load(path):
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(_win_retry(lambda: path.read_text(encoding="utf-8")))
         if isinstance(data, dict):
             return data
         raise ValueError("expected JSON object")
     except FileNotFoundError:
+        return {}
+    except PermissionError:
         return {}
     except (OSError, ValueError) as error:
         backup = path.with_name(f"{path.name}.corrupt.{int(time.time())}")
@@ -174,7 +187,7 @@ def cached(path, parse=str):
         hit = _file_cache.get(key)
     if not (hit and hit[0] == sig):
         try:
-            parsed = parse(path.read_text(encoding="utf-8"))
+            parsed = parse(_win_retry(lambda: path.read_text(encoding="utf-8")))
         except (OSError, ValueError):
             return None
         hit = (sig, parsed)
@@ -196,7 +209,7 @@ def write_atomic(path, text):
             file.write(text)
             file.flush()
             os.fsync(file.fileno())  # A power cut must not leave an empty file.
-        os.replace(temp, path)
+        _win_retry(lambda: os.replace(temp, path))
     except BaseException:
         Path(temp).unlink(missing_ok=True)
         raise
@@ -500,8 +513,12 @@ def relay_post(base_url, topic, text, token="", wait=30):
 def relay_poll(base_url, topics, since, token=""):
     request = urllib.request.Request(f"{base_url}/{','.join(topics)}/json?poll=1&since={since}",
                                      headers=relay_headers(token))
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return [json.loads(line) for line in response if line.strip()]
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return [json.loads(line) for line in response if line.strip()]
+    except urllib.error.HTTPError as error:
+        error.close()
+        raise
 
 
 def relay_targets(bot, use, code=None):
@@ -551,11 +568,16 @@ def move_pending(use, bot, now):
     """Codes whose counters may still report to the old relay during a move."""
     if not relay_released(bot, use):
         return list(bot["people"])
-    released_at = (use.get("move") or {}).setdefault("released_at", now)
-    grace = now - released_at < MOVE_GRACE_DAYS * DAY
+    move = use.get("move") or {}
+    if "released_at" not in move:
+        move["released_at"] = now
+        move["unreported"] = [c for c, p in bot["people"].items()
+                              if p.get("chat") not in (None, bot["owner"]) and not computers_of(use, c)]
+    grace = now - move["released_at"] < MOVE_GRACE_DAYS * DAY
+    unreported = set(move.get("unreported") or ())
     return [code for code in bot["people"]
             if (not all(c.get("moved") for c in comps) if (comps := active_computers(use, code, now))
-                else grace and use.get("people", {}).get(code, {}).get("counter"))]
+                else grace and (use.get("people", {}).get(code, {}).get("counter") or code in unreported))]
 
 
 def move_codes(use, bot, now):
@@ -1286,28 +1308,47 @@ def offer_job(use, bot):
     new = cached_release()
     if not new.get("version") or "signature" not in new:
         return None
-    move = use.get("move")
-    version, at = use.get("offered", [0, 0])
+    now, move = time.time(), use.get("move")
+    offered = use.get("offered") or [0, 0]
+    version, at = offered[0], offered[1]
     behind = any(0 < computer["version"] < new["version"] for code in use.get("people", {}) for computer in computers_of(use, code))
     moving = bool(move and relay_released(bot, use) and (move["codes"] or move["final_read"]))
-    if not ((behind or moving) and (version != new["version"] or time.time() - at > AGAIN)):
+    retry_after = offered[3] if len(offered) > 3 and version == new["version"] else 0
+    if not (behind or moving) or now < retry_after:
+        return None
+    all_targets = relay_targets(bot, use) if moving else [active_relay(bot)]
+    if version == new["version"] and now - at <= AGAIN:
+        done_urls = set(offered[2]) if len(offered) > 2 else {t[0] for t in all_targets}
+    else:
+        done_urls, at = set(), 0
+    pending_targets = [t for t in all_targets if t[0] not in done_urls]
+    if not pending_targets:
         return None
     packed = base64.b64encode(gzip.compress(json.dumps({key: new[key] for key in ("program", "signature")}).encode())).decode()
     pieces = [packed[start:start + 3000] for start in range(0, len(packed), 3000)]  # The relay takes 4096 letters.
-    return new["version"], bot["updates"], pieces, (relay_targets(bot, use) if moving else [active_relay(bot)])
+    return new["version"], bot["updates"], pieces, pending_targets, sorted(done_urls), at
 
 
 def send_offer(job):
     if not job:
         return None
-    version, topic, pieces, targets = job
-    try:
-        for url, token in targets:
+    version, topic, pieces, targets, prev_done, prev_at = job
+    done, rate_limited, failed = set(prev_done), False, False
+    for url, token in targets:
+        try:
             for part, data in enumerate(pieces):
                 relay_post(url, topic, json.dumps({"version": version, "part": part, "of": len(pieces), "data": data}), token=token)
-        return [version, time.time()]
-    except OFFLINE:
+            done.add(url)
+        except urllib.error.HTTPError as error:
+            failed = True
+            rate_limited = rate_limited or error.code == 429
+        except OFFLINE:
+            failed = True
+    if not done and not rate_limited:
         return None
+    now = time.time()
+    stamp = prev_at or now
+    return [version, now if not failed else stamp, sorted(done), (now + OFFER_RETRY) if rate_limited else 0]
 
 
 def openssl(*command, text=""):
@@ -1452,7 +1493,7 @@ def watch_plan():
         try:
             start_plan(bot)
             found = file.stat()
-            if time.time() - found.st_mtime < 20 or not found.st_size:
+            if file.is_file() and (time.time() - found.st_mtime < 20 or not found.st_size):
                 return  # Someone may still be writing.
             new = follow_plan(bot)
             now = file.stat()
@@ -1479,8 +1520,12 @@ def telegram(token, method, wait=30, **body):
 def post(url, data, kind, wait=30, headers=None):
     all_headers = {"Content-Type": kind, **(headers or {})}
     request = urllib.request.Request(url, data=data, headers=all_headers)
-    with urllib.request.urlopen(request, timeout=wait) as response:
-        return json.load(response)
+    try:
+        with urllib.request.urlopen(request, timeout=wait) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        error.close()
+        raise
 
 
 changing = threading.RLock()  # Serializes bot.json mutations without blocking network I/O.
@@ -2026,10 +2071,10 @@ WINDOWS_LINE = (
     "$f = (gci -LiteralPath $d -Depth 1 -fi family-counter*.js -ea 0 | sort LastWriteTime | select -l 1).FullName; "
     "$a = (gci \"$env:LOCALAPPDATA\\Programs\\Antigravity*\\Antigravity.exe\", "
     "\"$env:LOCALAPPDATA\\Antigravity*\\Antigravity.exe\", "
-    "\"$env:ProgramFiles\\Antigravity*\\Antigravity.exe\" -ea 0 | select -f 1).FullName; "
+    "\"$env:ProgramFiles\\Antigravity*\\Antigravity.exe\" -ea 0 | sort { $_.FullName -match 'bak|old|copy' } | select -f 1).FullName; "
     "if (!$a) { $a = (gci \"$env:LOCALAPPDATA\\Programs\\Antigravity*\\Antigravity*.exe\", "
     "\"$env:LOCALAPPDATA\\Antigravity*\\Antigravity*.exe\", "
-    "\"$env:ProgramFiles\\Antigravity*\\Antigravity*.exe\" -ea 0 | select -f 1).FullName }; "
+    "\"$env:ProgramFiles\\Antigravity*\\Antigravity*.exe\" -ea 0 | sort { $_.FullName -match 'bak|old|copy' } | select -f 1).FullName }; "
     "if (!$a) { $a = (gcm node -ea 0).Source }; "
     "if (!$f) { 'Save family-counter.js in Downloads first.' } elseif (!$a) { 'Install Antigravity or Node.js first.' } "
     "else { try { $env:ELECTRON_RUN_AS_NODE=1; & { $ErrorActionPreference='Continue'; & $a $f 2>&1 | Out-Host } } "

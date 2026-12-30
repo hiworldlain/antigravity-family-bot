@@ -493,7 +493,10 @@ function count(event, model, opts = {}) {
     }
 
     known.counted += rows.length;
-    if (tail.total > 0 && (rows.length || (!reset && saved && saved.sawTokens === undefined && known.counted > 0))) known.sawTokens = true;
+    const hadGenTokens = genRows.some((r) => r.hasUsage) || (known.genIdx >= 0 && known.counted > 0);
+    if (hadGenTokens || (tail.total > 0 && (rows.length || (!reset && saved && saved.sawTokens === undefined && known.counted > 0)))) {
+      known.sawTokens = true;
+    }
     for (const row of rows) known.last = Math.max(known.last, row[0]);
     known.stepTs = [...stepTimes].slice(-60);
     const sigCutoff = Math.max(Date.now(), known.last) - SIG_WINDOW_MS;
@@ -501,7 +504,8 @@ function count(event, model, opts = {}) {
     known.trSigs = trSigs.filter((e) => e[0] >= sigCutoff).slice(-40);
 
     // Without numbers in either source, count the request itself so the bot detects schema changes.
-    if (event.hookEventName === 'PostInvocation' && !rows.length && !genRows.some((r) => r.hasUsage) && !(tail.total > 0 && known.sawTokens)) {
+    if (event.hookEventName === 'PostInvocation' && !rows.length && !genRows.some((r) => r.hasUsage)
+      && !(known.sawTokens && (tail.total > 0 || known.genIdx >= 0))) {
       rows.push([Date.now(), model, 0, 0, 0]);
       known.blank++;
     }
@@ -526,9 +530,13 @@ function paused(model) {
 
 const relayBase = RELAY && typeof RELAY.base === 'string' ? RELAY.base.replace(/\/+$/, '') : '';
 const relayToken = RELAY && typeof RELAY.token === 'string' ? RELAY.token : '';
-const relayUrl = (url) => (relayBase && url
-  ? String(url).replace(/^https?:\/\/.*\/([^/?]+(?:\/json\?.*)?)$/, (_, tail) => relayBase + '/' + tail)
-  : url);
+const relayUrl = (url) => {
+  if (!relayBase || !url) return url;
+  try {
+    const u = new URL(String(url)), m = /\/([^/]+(?:\/json)?)$/.exec(u.pathname);
+    return m ? relayBase + '/' + m[1] + u.search : url;
+  } catch { return url; }
+};
 
 async function ask(url, options = {}, ms) {
   const headers = { ...(options.headers || {}) };
@@ -540,19 +548,20 @@ async function ask(url, options = {}, ms) {
 
 async function send(lines = [], info = about()) {
   const base = parse(info) || {}, nowMin = Date.now() / 60000, use = [];
-  let body = JSON.stringify({ ...base, use });
+  let body = JSON.stringify({ ...base, use }), consumed = 0;
   for (const line of lines) {
     if (use.length >= ROWS) break;
     const row = Array.isArray(line) ? line : parse(line);
-    if (!Array.isArray(row) || !Number.isFinite(row[0])) continue;
+    if (!Array.isArray(row) || !Number.isFinite(row[0])) { consumed++; continue; }
     const wire = [Math.max(0, Math.round((nowMin - row[0]) * 100) / 100), ...row.slice(1)];
     const next = JSON.stringify({ ...base, use: [...use, wire] });
     if (use.length && Buffer.byteLength(next) > 3600) break;
     use.push(wire);
     body = next;
+    consumed++;
   }
   await ask(CONFIG.url, { method: 'POST', body }, 30000);
-  return use.length;
+  return consumed;
 }
 
 // The messages that wait on the relay, oldest first.
@@ -647,7 +656,10 @@ function compare() {
   let late = 0;
   const allChats = chats(seen);
   const liveIds = new Set(allChats.map((c) => c.id)), liveKeys = new Set(allChats.map((c) => chatKey(c.id)));
-  allChats.forEach((c) => { if (c.tr && seen[c.id] && seen[c.id].tr !== c.tr) seen[c.id].tr = c.tr; });
+  allChats.forEach((c) => {
+    if (c.tr && seen[c.id] && seen[c.id].tr !== c.tr) seen[c.id].tr = c.tr;
+    if (seen[c.id] && !Number.isInteger(seen[c.id].genIdx) && c.at === seen[c.id].at) seen[c.id].genIdx = maxGenIdx(c.db);
+  });
   allChats.filter((chat) => chat.at > since && chat.at !== (seen[chat.id] || {}).at)
     .sort((a, b) => a.at - b.at)
     .forEach(({ root, id, db, tr, at }) => {
@@ -684,12 +696,13 @@ function compare() {
 const pending = () => read(file('waiting.txt')) || read(file('sending.txt')) || fs.existsSync(file('moving.txt'))
   || read(file('reported')) !== about();
 
-async function check() {
+async function check(fromUpdated = false) {
   const lock = file('check.lock'), token = tryLock(lock, 180000);
   if (!token) return;
   let needSend = false, fast = false;
   try {
     touch('checked');
+    if (process.platform === 'darwin' && !fromUpdated && fs.existsSync(PLIST) && !fs.existsSync(file('plist-loaded'))) register();
     if (!SYNC_MS || Date.now() - changed(file('synced')) >= SYNC_MS) {
       if (await update().catch(() => {})) {
         unlock(lock, token);
@@ -758,7 +771,7 @@ async function update() {
 async function updated() {
   [file('states.json'), file('synced')].forEach((f) => rm(f));
   const reload = register(true);
-  await check();
+  await check(true);
   if (reload) detach('sh', reload);
 }
 
@@ -853,7 +866,7 @@ async function sendWaiting(fast = false) {
       addUp();
       const minMinute = (Date.now() - MAX_QUEUE_AGE_MS) / 60000;
       const rawNonEmpty = read(file('sending.txt')).split('\n').filter(Boolean);
-      const rows = rawNonEmpty.filter((l) => { const r = parse(l); return Array.isArray(r) && r[0] >= minMinute; }).slice(-5000);
+      const rows = rawNonEmpty.filter((l) => { const r = parse(l); return Array.isArray(r) && Number.isFinite(r[0]) && r[0] >= minMinute; }).slice(-5000);
       if (rows.length !== rawNonEmpty.length) try { save(file('sending.txt'), rows.map((r) => r + '\n').join('')); } catch {}
       const now = about();
       if (!rows.length && read(file('reported')) === now) return;
@@ -924,7 +937,7 @@ function register(deferReload = false) {
 }
 
 function stopTask() {
-  if (process.platform === 'darwin') spawnSync('launchctl', ['bootout', 'gui/' + process.getuid() + '/' + TASK]);
+  if (process.platform === 'darwin') spawnSync('launchctl', ['bootout', 'gui/' + (process.getuid ? process.getuid() : 501) + '/' + TASK]);
   if (process.platform === 'win32') spawnSync('schtasks', ['/Delete', '/F', '/TN', TASK], { windowsHide: true });
 }
 
@@ -995,13 +1008,20 @@ function remove() {
   if (Object.keys(hooks).length) write(HOOKS, JSON.stringify(hooks, null, 2) + '\n');
   stopTask();
   [Object.keys(hooks).length ? '' : HOOKS, HOOKS + '.backup', PLIST].filter(Boolean).forEach((f) => rm(f));
-  try {
-    fs.rmSync(DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-  } catch {
-    if (process.platform === 'win32') {
-      // When invoked via %USERPROFILE%\.family-counter\run.cmd remove, cmd.exe holds run.cmd open until exit.
-      detach('cmd.exe', ['/d', '/s', '/c', '"ping -n 3 127.0.0.1 >nul & rd /s /q "%FC_DIR%""'],
-        { cwd: os.tmpdir(), windowsVerbatimArguments: true, env: { ...process.env, FC_DIR: DIR } });
+  const deferCmdCleanup = () => detach('cmd.exe', ['/d', '/s', '/c', '"ping -n 2 127.0.0.1 >nul & rd /s /q "%FC_DIR%""'],
+    { cwd: os.tmpdir(), windowsVerbatimArguments: true, env: { ...process.env, FC_DIR: DIR } });
+  const viaRunCmd = process.platform === 'win32' && fs.existsSync(file('run.cmd'));
+  if (viaRunCmd) {
+    // Delete all state and secrets now, but leave run.cmd for 1s so an outer cmd.exe running run.cmd exits 0 cleanly.
+    for (const e of list(DIR)) {
+      if (e.name.toLowerCase() !== 'run.cmd') rm(file(e.name), { recursive: true });
+    }
+    deferCmdCleanup();
+  } else {
+    try {
+      fs.rmSync(DIR, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    } catch {
+      if (process.platform === 'win32') deferCmdCleanup();
     }
   }
   console.log('Removed. Restart Antigravity.');

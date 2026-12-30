@@ -213,6 +213,9 @@ class RelayTest(unittest.TestCase):
 
         self.assertEqual(self.claim(tok, base=base, claim="deploy-secret-99"), 200)
         self.assertEqual(self.claim(tok, base=base, claim="deploy-secret-99"), 409)
+        # Once claimed, /_claim always returns 409 without leaking whether a guessed claim secret matched.
+        self.assertEqual(self.claim(tok, base=base, claim="wrong"), 409)
+        self.assertEqual(self.claim(tok, base=base), 409)
         self.assertEqual(self.req("/t1", "POST", b"ok", token=tok, base=base)[0], 200)
 
         # Cloud Run (require_claim_secret=True) fails closed when CLAIM_SECRET is empty.
