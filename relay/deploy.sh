@@ -65,5 +65,5 @@ if [ -z "${CLAIM_SECRET:-}" ]; then
   echo "Updated existing relay at: $URL (existing CLAIM_SECRET preserved; no re-claim needed if already set up)."
 else
   echo "Deployed unclaimed relay at: $URL"
-  echo "Paste this into setup (python3 family_limit.py setup): $URL#$CLAIM_SECRET"
+  echo "Paste this into setup (python3 family_limit.py setup, or setup --relay to switch): $URL#$CLAIM_SECRET"
 fi

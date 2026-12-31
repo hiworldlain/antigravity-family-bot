@@ -192,8 +192,8 @@ class SharesTest(unittest.TestCase):
     def test_forgotten_reports_are_not_waited_for(self):
         self.read(1.0)
         self.work("sam", 0, 1_000)
-        self.now += 13 * HOUR  # The relay forgets after 12 hours.
-        self.use["deaf"] = self.now - fl.DAY / 2
+        self.now += 25 * HOUR  # The relay forgets after 24 hours.
+        self.use["deaf"] = self.now - fl.DAY
         self.work("kim", 30, 1_000)
         self.read(0.9)
         self.watch(0.9, 19)

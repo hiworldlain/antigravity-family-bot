@@ -1,6 +1,6 @@
 """Splits a shared Google Antigravity plan between a family, on Telegram.
 
-    python3 family_limit.py setup [plan file]
+    python3 family_limit.py setup [--relay] [plan file]
 
 Setup starts the family bot as a small background service. The plan file gives
 each person a number of Pros. Every minute, the bot reads how much of the
@@ -10,9 +10,9 @@ tells each person when their Pros are half used and used up, and the counter
 then pauses them. The family's group hears when a weekly quota runs out or
 resets, and the owner gets the week's total an hour before each reset.
 
-Each counter also checks local logs every 2 minutes on your own relay (every 5 minutes
-on ntfy.sh) and updates once an hour, and the owner hears when one is broken. A new version of
-the counter goes to everyone when the owner says yes.
+Each counter also checks local logs every 2 minutes and updates once an hour,
+and the owner hears when one is broken. A new version of the counter goes to
+everyone when the owner says yes.
 
 Commands and numbers are answered here, without AI. Anything else goes to the
 Hermes profile "family-agent" with all of its tools off, so that nobody in the
@@ -63,7 +63,6 @@ LOG = FOLDER / "bot.log"
 LOG_MAX_BYTES = 5 * 1024 * 1024
 SERVICE = "family-limit.bot"
 TELEGRAM = os.environ.get("FAMILY_LIMIT_TELEGRAM") or "https://api.telegram.org"
-DEFAULT_RELAY = "https://ntfy.sh"
 TITLE = "Our Antigravity family plan"
 PROS = 20  # Every Pro is one twentieth of the weekly plan.
 QUOTAS = {"gemini-weekly": "Gemini", "3p-weekly": "Claude and GPT"}  # Only weekly quotas; 5-hour limits are never counted.
@@ -87,14 +86,14 @@ RESET_RACE_GRACE = 900  # Seconds (15 min) to wait when reset_time advances befo
 AUDIT_MAX = 60  # Recent audit entries kept per quota. The newest of them are shown in family-usage.md.
 DAY = 86400
 KEEP = 2 * DAY  # Seconds that the details of each request are kept.
-MOVE_GRACE_DAYS = 30  # Keep dual-relay migration open up to 30 days for offline/legacy counters unless owner runs /donemove.
+MOVE_GRACE_DAYS = 30  # Keep dual-relay migration open up to 30 days for offline counters unless owner runs /donemove.
 RELAY_OVERLAP = 15  # Seconds of overlap when polling relays so concurrent publishes are never missed.
 RELAY_ID_CAP = 2000
 GROUP_CONTEXT_MAX = 20  # Max buffered unaddressed messages kept per group in memory.
 GROUP_CONTEXT_TTL = 2 * 3600  # Seconds (2 hours) before buffered group messages expire.
 GROUP_CONTEXT_CHARS = 500  # Max characters kept per buffered or quoted message.
 MODELS = 20  # Different models of one person in a week that get a line of their own.
-AGAIN = DAY / 4  # Seconds between two copies of a pause or an update, because the relay forgets after 12 hours.
+AGAIN = DAY / 2  # Seconds between two copies of a pause or an update, because the relay forgets after 24 hours.
 OFFER_RETRY = 900  # Seconds (15 min) before retrying an update offer after an HTTP 429 rate limit.
 CACHED, OUTPUT = 0.1, 6  # What these tokens cost next to an input token, as in Google's prices for Gemini Pro.
 UNMEASURED = 10000  # The tokens of a request without numbers.
@@ -509,8 +508,12 @@ def add_tokens(person, quota, model, counts):
     week[model] = [a + b for a, b in zip(week.get(model, [0, 0, 0, 0]), counts)]
 
 
+def relay_text(value):
+    return value.strip() if isinstance(value, str) else ""
+
+
 def clean_relay_url(url):
-    url = (url or "").strip().rstrip("/")
+    url = relay_text(url).rstrip("/")
     if not url:
         return ""
     parsed = urllib.parse.urlsplit(url)
@@ -519,18 +522,50 @@ def clean_relay_url(url):
     return url
 
 
+def move_relay(move):
+    """(url, token) for an in-progress move when both are non-empty strings, else ('', '')."""
+    if not isinstance(move, dict):
+        return "", ""
+    url, token = relay_text(move.get("from")).rstrip("/"), relay_text(move.get("token"))
+    return (url, token) if url and token else ("", "")
+
+
+def saved_use_relay(use):
+    """(url, token) last recorded in use['relay'] when both are non-empty strings, else ('', '')."""
+    saved = use.get("relay") if isinstance(use, dict) else None
+    if not isinstance(saved, list) or len(saved) < 2:
+        return "", ""
+    url, token = relay_text(saved[0]).rstrip("/"), relay_text(saved[1])
+    return (url, token) if url and token else ("", "")
+
+
 def active_relay(bot):
-    """(url, token): FAMILY_LIMIT_RELAY, else the family's own relay, else ntfy.sh."""
-    saved = bot.get("relay") or {}
-    url = (os.environ.get("FAMILY_LIMIT_RELAY") or "").strip().rstrip("/")
-    if not url:
-        return (saved["url"], saved.get("token", "")) if saved else (DEFAULT_RELAY, "")
-    token = (os.environ.get("FAMILY_LIMIT_RELAY_TOKEN") or "").strip()
-    return url, token or (saved.get("token", "") if url == saved.get("url") else "")
+    """(url, token) for the family's self-hosted relay (or FAMILY_LIMIT_RELAY override). Both must be non-empty."""
+    saved = (bot or {}).get("relay")
+    saved = saved if isinstance(saved, dict) else {}
+    saved_url = relay_text(saved.get("url")).rstrip("/")
+    saved_token = relay_text(saved.get("token"))
+    raw_env = relay_text(os.environ.get("FAMILY_LIMIT_RELAY"))
+    if raw_env:
+        url = clean_relay_url(raw_env)
+        if not url:
+            raise ValueError("Relay URL must start with https:// (or http:// for local tests).")
+        token = relay_text(os.environ.get("FAMILY_LIMIT_RELAY_TOKEN")) or (saved_token if url == saved_url else "")
+    else:
+        url, token = (clean_relay_url(saved_url) if saved_url else ""), saved_token
+    if not url or not token:
+        raise RuntimeError(
+            "Self-hosted relay is not configured (missing URL or bearer token). "
+            "Run ./relay/deploy.sh and then `python3 family_limit.py setup --relay`."
+        )
+    return url, token
 
 
 def relay_headers(token=""):
-    return {"Authorization": f"Bearer {token}"} if token else {}
+    token = relay_text(token)
+    if not token:
+        raise RuntimeError("Relay bearer token is required.")
+    return {"Authorization": f"Bearer {token}"}
 
 
 def relay_post(base_url, topic, text, token="", wait=30):
@@ -553,8 +588,9 @@ def relay_targets(bot, use, code=None):
     """The active relay, plus the old one while a move still needs it (for one person, or for anyone)."""
     targets = [active_relay(bot)]
     move = use.get("move")
-    if move and (code in move["codes"] if code else move["codes"] or move["final_read"]):
-        targets.append((move["from"], move.get("token", "")))
+    old_url, old_token = move_relay(move)
+    if old_url and (code in move.get("codes", ()) if code else move.get("codes") or move.get("final_read")):
+        targets.append((old_url, old_token))
     return targets
 
 
@@ -574,12 +610,11 @@ def relay_released(bot, use=None):
 
 
 def sync_relay_move(bot, use, now):
-    """Starts a direct per-computer move when the bot switches to a new relay."""
+    """Starts a direct per-computer move when the bot switches from one self-hosted relay to another."""
     base_url, token = active_relay(bot)
-    saved = use.get("relay")
-    prev_url, prev_token = (saved, "") if isinstance(saved, str) else (saved or (None, ""))
-    if prev_url is None and (use.get("last") or use.get("people")) and base_url != DEFAULT_RELAY:
-        prev_url = DEFAULT_RELAY
+    if "move" in use and not move_relay(use.get("move"))[0]:
+        use.pop("move", None)
+    prev_url, prev_token = saved_use_relay(use)
     if prev_url and prev_url != base_url:
         for person in use.get("people", {}).values():
             person.pop("pause", None)
@@ -587,7 +622,7 @@ def sync_relay_move(bot, use, now):
                 computer["moved"] = False
         use["move"] = {"from": prev_url, "token": prev_token, "codes": list(bot["people"]), "final_read": [],
                        "last": last_seen(use, bot)}
-        use["last"] = {"time": max(0, int(now) - DAY // 2), "ids": [], "topics": {}}
+        use["last"] = {"time": max(0, int(now) - DAY), "ids": [], "topics": {}}
         use["offered"] = [0, 0]
     use["relay"] = [base_url, token]
 
@@ -690,10 +725,12 @@ def poll_job(bot, use, now):
     base_url, token = active_relay(bot)
     topics = list(bot["people"])
     old = None
-    if move := use.get("move"):
+    old_url, old_token = move_relay(use.get("move"))
+    if old_url:
+        move = use["move"]
         move["codes"], move["final_read"] = move_codes(use, bot, now)
         if codes := [*move["codes"], *move["final_read"]]:
-            old = (move["from"], codes, relay_since(move["last"], codes), move.get("token", ""))
+            old = (old_url, codes, relay_since(move["last"], codes), old_token)
     return {"main": (base_url, topics, relay_since(last_seen(use, bot), topics), token), "old": old}
 
 
@@ -714,9 +751,8 @@ def apply_fetched(bot, use, fetched, now):
         return
     main_msgs, main_topics = fetched["main"]
     if main_msgs is not None:
-        retention = DAY if active_relay(bot)[0] != DEFAULT_RELAY else DAY / 2
-        if now - use.get("heard", now) > retention:
-            use["deaf"] = now - retention  # The relay has forgotten what came before this.
+        if now - use.get("heard", now) > DAY:
+            use["deaf"] = now - DAY  # The relay has forgotten what came before this.
         use["heard"] = now
         use["last"] = ingest_messages(main_msgs, last_seen(use, bot), bot, use, now, moved=True, polled_topics=main_topics)
     if not (move := use.get("move")):
@@ -1401,21 +1437,16 @@ def by_hand(use, bot):
 
 def relay_line(bot, use=None):
     base_url, token = active_relay(bot)
-    move = (use or {}).get("move")
-    if token or (move and move.get("from") and move["from"] != base_url) or "const RELAY = {" in cached_release().get("program", ""):
-        return f"const RELAY = {json.dumps({'base': base_url, 'token': token})};"
-    return "const RELAY = null;"
+    return f"const RELAY = {json.dumps({'base': base_url, 'token': token})};"
 
 
 def counter_program(bot, use=None):
-    """The counter source on disk with the family's own relay (or rollback target) baked in before signing."""
+    """The counter source on disk with the family's relay baked in before signing."""
     program = cached(COUNTER) or ""
-    marker, line = "const RELAY = null;", relay_line(bot, use)
-    if line == marker:
-        return program
+    marker = "const RELAY = null;"
     if marker not in program:
         raise RuntimeError("Counter source is missing const RELAY = null;")
-    return program.replace(marker, line, 1)
+    return program.replace(marker, relay_line(bot, use), 1)
 
 
 def ask_job(use, bot):
@@ -1474,7 +1505,7 @@ def offer_job(use, bot):
     offered = use.get("offered") or [0, 0]
     version, at = offered[0], offered[1]
     behind = any(0 < computer["version"] < new["version"] for code in use.get("people", {}) for computer in computers_of(use, code))
-    moving = bool(move and relay_released(bot, use) and (move["codes"] or move["final_read"]))
+    moving = bool(move_relay(move)[0] and relay_released(bot, use) and (move.get("codes") or move.get("final_read")))
     retry_after = offered[3] if len(offered) > 3 and version == new["version"] else 0
     if not (behind or moving) or now < retry_after:
         return None
@@ -1487,7 +1518,7 @@ def offer_job(use, bot):
     if not pending_targets:
         return None
     packed = base64.b64encode(gzip.compress(json.dumps({key: new[key] for key in ("program", "signature")}).encode())).decode()
-    pieces = [packed[start:start + 3000] for start in range(0, len(packed), 3000)]  # The relay takes 4096 letters.
+    pieces = [packed[start:start + 24000] for start in range(0, len(packed), 24000)]  # The relay takes 32 KB.
     return new["version"], bot["updates"], pieces, pending_targets, sorted(done_urls), at
 
 
@@ -1698,6 +1729,7 @@ changing = threading.RLock()  # Serializes bot.json mutations without blocking n
 
 
 def serve():
+    active_relay(load(BOT))
     for work in (keep_checking, keep_asking):
         threading.Thread(target=work, daemon=True).start()
     offset, last_problem = 0, None
@@ -2150,7 +2182,8 @@ def audit_text(use, people):
 
 def move_line(use, people):
     """Shows relay migration progress while active computers are moving to the new relay."""
-    if not (move := use.get("move")):
+    move = use.get("move")
+    if not move_relay(move)[0]:
         return ""
     now, items = time.time(), []
     for code, person in people.items():
@@ -2197,12 +2230,11 @@ def own_counter(bot, code):
     is_owner = bot["people"][code]["chat"] == bot["owner"]
     version = max(int(time.time()), released.get("version", 0)) if is_owner else (released.get("version") or int(time.time()))
     program = counter_program(bot, use) if is_owner else (released.get("program") or counter_program(bot, use))
-    base_url, token = active_relay(bot)
-    move = use.get("move")
-    saved_relay = use.get("relay")
-    prev_url = saved_relay[0] if isinstance(saved_relay, list) and saved_relay else (saved_relay if isinstance(saved_relay, str) else "")
-    if (token or move or (prev_url and prev_url != base_url)) and relay_line(bot, use) not in program:
-        base_url = (move["from"] if move else prev_url) or DEFAULT_RELAY
+    base_url, _ = active_relay(bot)
+    if relay_line(bot, use) not in program:
+        move_url, _ = move_relay(use.get("move"))
+        prev_url, _ = saved_use_relay(use)
+        base_url = move_url or prev_url or base_url
     config = json.dumps({"url": f"{base_url}/{code}", "updates": f"{base_url}/{bot['updates']}", "version": version,
                          "key": openssl("rsa", "-in", KEY, "-pubout").decode()})
     return program.replace("const CONFIG = {};", f"const CONFIG = {config};", 1)
@@ -2211,7 +2243,7 @@ def own_counter(bot, code):
 def send_counter(bot, chat, code):
     note = ("This file is only for you. It counts the tokens you use in Antigravity. If the owner wants that, it also pauses "
             "Antigravity when your Pros are used up. It looks in Antigravity's local chat databases for those numbers. What you "
-            "write is never sent. Every 2 minutes on your own relay (every 5 minutes on ntfy.sh) it checks local logs (sending "
+            "write is never sent. Every 2 minutes it checks local logs (sending "
             "nothing when idle) and once an hour it checks for updates signed on the owner's computer.")
     edge = secrets.token_hex(16)
     fields = "".join(f'--{edge}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'
@@ -2493,10 +2525,10 @@ def run_agent(command, folder, text):
 
 
 def claim_relay(url):
-    raw, _, secret = (url or "").strip().partition("#")
+    raw, _, secret = relay_text(url).partition("#")
     base = clean_relay_url(raw)
-    if not base or base == DEFAULT_RELAY:
-        return None
+    if not base:
+        raise ValueError("A self-hosted relay URL is required. Deploy one first with ./relay/deploy.sh.")
     new_token = secrets.token_urlsafe(32)
     payload = {"token": new_token}
     if secret.strip():
@@ -2537,7 +2569,7 @@ def preflight_warnings():
     return warnings
 
 
-def setup(plan=""):
+def setup(plan="", change_relay=False):
     bot = load(BOT)
     token = bot.get("token")
     me = token and who_is(token)
@@ -2555,12 +2587,28 @@ def setup(plan=""):
         raise RuntimeError("TELEGRAM_ALLOWED_USERS in ~/.hermes/.env must start with your own Telegram id.")
     if not (HERMES / "profiles" / PROFILE).is_dir():
         raise RuntimeError(f"Make the Hermes profile first: hermes profile create {PROFILE}")
-    relay, chosen_relay = bot.get("relay"), ""
-    if "FAMILY_LIMIT_RELAY" not in os.environ and not relay:
-        if chosen := ask("Own relay URL#secret (leave blank for ntfy.sh): ", RELAY_BOX):
-            raw, _, _ = chosen.strip().partition("#")
-            clean_relay_url(raw)  # Validate URL format before doing any local writes or claiming.
-            chosen_relay = chosen
+    saved_relay = bot.get("relay")
+    has_relay = (isinstance(saved_relay, dict)
+                 and bool(relay_text(saved_relay.get("url")).rstrip("/"))
+                 and bool(relay_text(saved_relay.get("token"))))
+    relay = saved_relay if has_relay else None
+    env_relay = bool(relay_text(os.environ.get("FAMILY_LIMIT_RELAY")))
+    chosen_relay = ""
+    if change_relay and env_relay:
+        raise RuntimeError("Unset FAMILY_LIMIT_RELAY before running `setup --relay`.")
+    if change_relay or (not env_relay and not has_relay):
+        chosen = ask("Self-hosted relay URL#secret (from ./relay/deploy.sh): ", RELAY_BOX)
+        if not chosen:
+            raise RuntimeError(
+                "A self-hosted relay is required. Deploy one first with ./relay/deploy.sh, "
+                "then paste the URL#secret it prints."
+            )
+        raw, _, _ = chosen.strip().partition("#")
+        if not clean_relay_url(raw):
+            raise ValueError("Relay URL must start with https:// (or http:// for local tests).")
+        chosen_relay = chosen
+    else:
+        active_relay({"relay": relay or {}})  # Fail fast if env or saved relay is invalid/incomplete.
     if bot.get("id") != me["id"]:
         bot = {"id": me["id"], "since": int(time.time()), "people": {}}
     bot.update(username=me["username"], token=token, owner=int(owner), groups=bot.get("groups", {}),
@@ -2645,10 +2693,8 @@ text returned of (display dialog "Paste the family bot token from BotFather, the
 
 RELAY_BOX = '''
 tell me to activate
-set d to display dialog "Paste the URL#secret printed by deploy.sh (or leave blank to use ntfy.sh)." \
-    default answer "" with title "Antigravity family bot" buttons {"Use ntfy.sh", "Save"} default button "Save"
-if button returned of d is "Save" then return text returned of d
-return ""
+text returned of (display dialog "Paste the URL#secret printed by ./relay/deploy.sh, then press Save." \
+    default answer "" with title "Antigravity family bot" buttons {"Cancel", "Save"} default button "Save")
 '''
 
 
@@ -2696,12 +2742,32 @@ def start_service():
     raise RuntimeError("macOS did not start the bot. Restart the Mac and try again.")
 
 
+def parse_setup_args(args):
+    change_relay, plans = False, []
+    for arg in args:
+        if arg == "--relay":
+            change_relay = True
+        elif arg.startswith("-"):
+            raise ValueError(f"Unknown option: {arg}. Usage: python3 family_limit.py setup [--relay] [plan file]")
+        else:
+            plans.append(arg)
+    if len(plans) > 1:
+        raise ValueError("Too many arguments. Usage: python3 family_limit.py setup [--relay] [plan file]")
+    plan = plans[0] if plans else ""
+    if re.match(r"https?://", plan, re.I):
+        raise ValueError("Pass --relay without a URL, then paste URL#secret when prompted.")
+    return plan, change_relay
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["serve"]:
-        serve()
+        try:
+            serve()
+        except (RuntimeError, ValueError) as error:
+            sys.exit(f"Cannot start: {error}")
     elif sys.argv[1:2] == ["setup"]:
         try:
-            setup(*sys.argv[2:3])
+            setup(*parse_setup_args(sys.argv[2:]))
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
             sys.exit(f"Not set up: {error}")
     else:

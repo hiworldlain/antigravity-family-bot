@@ -6,15 +6,14 @@
 // sends only those numbers and a random computer ID, OS, version and health
 // state. What you write never leaves your computer.
 //
-// Every 2 minutes on your own relay (every 5 minutes on ntfy.sh) it scans locally for
-// missed turns (sending nothing when idle) and once an hour checks for signed updates
-// approved by the plan owner.
+// Every 2 minutes it scans locally for missed turns (sending nothing when idle)
+// and once an hour checks for signed updates approved by the plan owner.
 //
 // The family bot sends you this file with the one line that sets it up. To take
 // it off again, run ~/.family-counter/run remove (or run.cmd remove on Windows).
 
 const CONFIG = {}; // The family bot fills this in for each person.
-const RELAY = null; // Filled in before signing when the family runs its own relay.
+const RELAY = null; // The family bot fills in {"base", "token"} before signing.
 
 const fs = require('fs'), os = require('os'), path = require('path'), crypto = require('crypto');
 const zlib = require('zlib');
@@ -28,23 +27,19 @@ const HOOKS = path.join(GEMINI, 'config', 'hooks.json');
 const TASK = 'family-counter'; // The background check, in the computer's own list of tasks.
 const PLIST = path.join(os.homedir(), 'Library', 'LaunchAgents', TASK + '.plist');
 const EVENTS = ['PreInvocation', 'PostInvocation', 'Stop'];
-const relayBase = RELAY && typeof RELAY.base === 'string' ? RELAY.base.replace(/\/+$/, '') : '';
-const relayToken = RELAY && typeof RELAY.token === 'string' ? RELAY.token : '';
-const OWN_RELAY = Boolean(relayBase && relayToken);
-const BATCH_MS = Number(process.env.FAMILY_COUNTER_BATCH_MS || 90000);
-const FLUSH_MS = Number(process.env.FAMILY_COUNTER_FLUSH_MS || (process.env.FAMILY_COUNTER_BATCH_MS ? BATCH_MS : 15000));
-const OWN_BATCH_MS = 15000; // Own relay batches for 15s instead of 90s; ntfy.sh keeps BATCH_MS.
-const OWN_FLUSH_MS = 3000; // Own relay flushes 3s after Stop/check.
-const SLOW_MS = 600000; // Public ntfy.sh takes 250 messages a day from one home; our own relay caps at 5000/day.
-const CHECK_MS = 300000; // Public ntfy.sh background check runs every 5 minutes (own relay uses 2 minutes).
-const OWN_CHECK_MS = 120000;
+const relayBase = RELAY && typeof RELAY.base === 'string' ? RELAY.base.trim().replace(/\/+$/, '') : '';
+const relayToken = RELAY && typeof RELAY.token === 'string' ? RELAY.token.trim() : '';
+const BATCH_MS = Number(process.env.FAMILY_COUNTER_BATCH_MS || 15000);
+const FLUSH_MS = Number(process.env.FAMILY_COUNTER_FLUSH_MS || (process.env.FAMILY_COUNTER_BATCH_MS ? BATCH_MS : 3000));
+const SLOW_MS = 600000; // Backoff once daily sends reach DAILY_CAP, and PreInvocation pause.json refresh interval.
+const DAILY_CAP = 5000; // Matches relay/main.py MAX_POSTS_PER_TOPIC_DAY.
+const CHECK_MINUTES = 2;
+const CHECK_MS = CHECK_MINUTES * 60000;
 const IDLE_MS = Number(process.env.FAMILY_COUNTER_IDLE_MS || 120000); // A chat that is at work may still be counted by hooks.
-const OWN_ACTIVE_GRACE_MS = 20000;
-const ACTIVE_GRACE_MS = Number(process.env.FAMILY_COUNTER_ACTIVE_GRACE_MS ?? (process.env.FAMILY_COUNTER_IDLE_MS === '0' ? 0 : 60000));
+const ACTIVE_GRACE_MS = Number(process.env.FAMILY_COUNTER_ACTIVE_GRACE_MS ?? (process.env.FAMILY_COUNTER_IDLE_MS === '0' ? 0 : 20000));
 const ENOUGH = 3; // Requests of a chat without a count before that is called a problem. One can be a canceled request.
-const ROWS = 40; // ntfy.sh / legacy 4KB relay row cap; own relay uses OWN_ROWS / OWN_MAX_BYTES with 413 fallback.
-const OWN_ROWS = 200;
-const OWN_MAX_BYTES = 28000;
+const ROWS = 200; // Max usage rows per relay POST (within the 32 KB relay limit).
+const MAX_BYTES = 28000; // Conservative byte cap under relay/main.py's 32768-byte limit.
 const PAUSE_REFRESH_MS = process.env.FAMILY_COUNTER_BATCH_MS ? 0 : 60000;
 const MAX_QUEUE_AGE_MS = 7 * 86400000;
 const MIN_VALID_TS = Date.UTC(2025, 0, 1);
@@ -89,7 +84,7 @@ const input = () => new Promise((done) => {
 // Runs before and after each model request, and when the work ends.
 async function hook() {
   let reply = {};
-  if (Date.now() - changed(file('checked')) > (OWN_RELAY ? OWN_CHECK_MS : CHECK_MS)) background('check');
+  if (Date.now() - changed(file('checked')) > CHECK_MS) background('check');
   try {
     const event = await input();
     const model = event.modelName || 'gemini';
@@ -566,38 +561,33 @@ const relayUrl = (url) => {
 };
 
 async function ask(url, options = {}, ms) {
-  const headers = { ...(options.headers || {}) };
-  if (relayToken) headers.Authorization = 'Bearer ' + relayToken;
+  if (!relayBase || !relayToken) throw new Error('relay not configured');
+  const headers = { ...(options.headers || {}), Authorization: 'Bearer ' + relayToken };
   const response = await fetch(relayUrl(url), { ...options, headers, signal: AbortSignal.timeout(ms) });
-  if (!response.ok) { const err = new Error('error ' + response.status); err.status = response.status; throw err; }
+  if (!response.ok) throw new Error('error ' + response.status);
   return response.text();
 }
 
-async function send(lines = [], info = about(), maxRows = OWN_RELAY ? OWN_ROWS : ROWS, maxBytes = OWN_RELAY ? OWN_MAX_BYTES : 3600) {
+async function send(lines = [], info = about()) {
   const base = parse(info) || {}, nowMin = Date.now() / 60000, use = [];
   let body = JSON.stringify({ ...base, use }), consumed = 0;
   for (const line of lines) {
-    if (use.length >= maxRows) break;
+    if (use.length >= ROWS) break;
     const row = Array.isArray(line) ? line : parse(line);
     if (!Array.isArray(row) || !Number.isFinite(row[0])) { consumed++; continue; }
     const wire = [Math.max(0, Math.round((nowMin - row[0]) * 100) / 100), ...row.slice(1)];
     const next = JSON.stringify({ ...base, use: [...use, wire] });
-    if (use.length && Buffer.byteLength(next) > maxBytes) break;
+    if (use.length && Buffer.byteLength(next) > MAX_BYTES) break;
     use.push(wire);
     body = next;
     consumed++;
   }
-  try {
-    await ask(CONFIG.url, { method: 'POST', body }, 30000);
-  } catch (err) {
-    if (err && err.status === 413 && maxBytes > 3600) return send(lines, info, ROWS, 3600);
-    throw err;
-  }
+  await ask(CONFIG.url, { method: 'POST', body }, 30000);
   return consumed;
 }
 
 // The messages that wait on the relay, oldest first.
-const receive = async (url, ms, since = '12h') => (await ask(url + '/json?poll=1&since=' + since, {}, ms)).split('\n').map(parse)
+const receive = async (url, ms, since = '24h') => (await ask(url + '/json?poll=1&since=' + since, {}, ms)).split('\n').map(parse)
   .filter((line) => line && line.event === 'message').map((line) => line.message);
 
 async function getPause(ms) {
@@ -612,7 +602,7 @@ async function getPause(ms) {
   save(file('pause.json'), JSON.stringify(Object.fromEntries(Object.entries(load('pause.json')).filter(([, v]) => Number(v?.until) > nowSec))));
 }
 
-// ------------------------------------------------------------ Background scan (2 min own relay / 5 min ntfy.sh)
+// ------------------------------------------------------------ Background scan (every 2 minutes)
 
 const SYNC_MS = Number(process.env.FAMILY_COUNTER_SYNC_MS ?? (process.env.FAMILY_COUNTER_BATCH_MS ? 0 : 3600000));
 
@@ -685,8 +675,6 @@ const state = () => {
 function compare() {
   const seen = load('chats.json'), states = load('states.json');
   const since = Number(read(file('since'))) || 0, now = Date.now();
-  const activeGraceMs = (process.env.FAMILY_COUNTER_ACTIVE_GRACE_MS !== undefined || process.env.FAMILY_COUNTER_IDLE_MS === '0')
-    ? ACTIVE_GRACE_MS : (OWN_RELAY ? OWN_ACTIVE_GRACE_MS : ACTIVE_GRACE_MS);
   let late = 0;
   const allChats = chats(seen);
   const liveIds = new Set(allChats.map((c) => c.id)), liveKeys = new Set(allChats.map((c) => chatKey(c.id)));
@@ -700,7 +688,7 @@ function compare() {
       const idle = now - at > IDLE_MS;
       const before = { made: 0, counted: 0, blank: 0, late: 0, ...seen[id], ...(tr ? { tr } : {}) };
       const { counted, blank } = counts(id);
-      const missed = count({ conversationId: id, transcriptPath: tr }, 'gemini', { db, maxTime: idle ? 0 : now - activeGraceMs });
+      const missed = count({ conversationId: id, transcriptPath: tr }, 'gemini', { db, maxTime: idle ? 0 : now - ACTIVE_GRACE_MS });
       if (missed < 0) return;
       late += missed;
       if (!idle) {
@@ -879,15 +867,12 @@ async function waitDelay(targetMs, flushMs) {
   }
 }
 
-// Waits briefly to coalesce rapid bursts, then sends all waiting use (draining multi-chunk backlogs immediately on own relay).
+// Waits briefly to coalesce rapid bursts, then sends all waiting use (draining multi-chunk backlogs immediately).
 async function sendWaiting(fast = false) {
   const lock = file('send.lock');
   if (fast) touch('flush');
   const token = tryLock(lock, SLOW_MS + 90000);
   if (!token) return; // Another one is already waiting (and will observe flush).
-  const batchMs = process.env.FAMILY_COUNTER_BATCH_MS ? BATCH_MS : (OWN_RELAY ? OWN_BATCH_MS : BATCH_MS);
-  const flushMs = (process.env.FAMILY_COUNTER_FLUSH_MS || process.env.FAMILY_COUNTER_BATCH_MS) ? FLUSH_MS : (OWN_RELAY ? OWN_FLUSH_MS : FLUSH_MS);
-  const dailyCap = OWN_RELAY ? 5000 : 180, fastCap = OWN_RELAY ? 5000 : 220;
   try {
     let drainMore = false;
     do {
@@ -896,11 +881,11 @@ async function sendWaiting(fast = false) {
       const already = day === today ? Number(sent) || 0 : 0;
       if (!drainMore) {
         if (!PAUSE_REFRESH_MS || Date.now() - changed(file('pause.json')) >= PAUSE_REFRESH_MS) await getPause(30000).catch(() => {});
-        await waitDelay(already < dailyCap ? batchMs : SLOW_MS, already < fastCap ? flushMs : SLOW_MS);
+        await waitDelay(already < DAILY_CAP ? BATCH_MS : SLOW_MS, already < DAILY_CAP ? FLUSH_MS : SLOW_MS);
         if (read(lock) !== token) return; // Another sender took over while the laptop was asleep.
         rm(file('flush'));
       } else {
-        if (already >= dailyCap) await waitDelay(SLOW_MS, SLOW_MS);
+        if (already >= DAILY_CAP) await waitDelay(SLOW_MS, SLOW_MS);
         if (read(lock) !== token) return;
       }
       try { fs.utimesSync(lock, new Date(), new Date()); } catch { return; }
@@ -916,7 +901,7 @@ async function sendWaiting(fast = false) {
       const remaining = rows.slice(sentCount);
       save(file('sending.txt'), remaining.map((r) => r + '\n').join(''));
       save(file('sent'), today + ' ' + (already + 1));
-      drainMore = remaining.length > 0 && sentCount > 0 && OWN_RELAY;
+      drainMore = remaining.length > 0 && sentCount > 0;
     } while (pending());
   } catch {
     // Not sent. The numbers stay in sending.txt and go with the next request.
@@ -941,14 +926,14 @@ const DARWIN_RELOAD = 'trap "" TERM; launchctl bootout "gui/$(id -u)/$1"; '
 const schtasksBin = () => (process.env.PATH || '').split(path.delimiter)
   .map((dir) => path.join(dir, 'schtasks.exe')).find(changed) || 'schtasks';
 
-// Makes Antigravity run the counter, and the computer the background check (2 min on own relay, 5 min on ntfy.sh).
+// Makes Antigravity run the counter, and the computer the 2-minute background check.
 function register(deferReload = false) {
   const hooks = readHooks();
   const run = [{ type: 'command', command: command(), timeout: 15 }];
   hooks['family-counter'] = Object.fromEntries(EVENTS.map((event) => [event, run]));
   write(HOOKS, JSON.stringify(hooks, null, 2) + '\n');
   const escape = (text) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  const checkMinutes = OWN_RELAY ? 2 : 5, checkSec = checkMinutes * 60;
+  const checkSec = CHECK_MINUTES * 60;
   if (process.platform === 'darwin') {
     const xml = (text) => '<string>' + escape(text) + '</string>';
     const plistText = '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict>\n<key>Label</key>' + xml(TASK)
@@ -960,15 +945,15 @@ function register(deferReload = false) {
       if (deferReload) return args;
       const res = spawnSync('sh', args);
       if (res.status !== 0) {
-        console.error('Warning: macOS launchctl could not load the ' + checkMinutes + '-minute background check (status '
+        console.error('Warning: macOS launchctl could not load the ' + CHECK_MINUTES + '-minute background check (status '
           + res.status + '). Re-run setup from a logged-in Mac Terminal session.');
       }
     }
   } else if (process.platform === 'win32') {
     // Windows would not run the task on battery without these settings, and without conhost, a black window would open.
-    const minute = String((parseInt(computerId(), 16) || 0) % checkMinutes).padStart(2, '0');
+    const minute = String((parseInt(computerId(), 16) || 0) % CHECK_MINUTES).padStart(2, '0');
     const task = '<?xml version="1.0" encoding="UTF-16"?>\r\n<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">'
-      + '<Triggers><TimeTrigger><Repetition><Interval>PT' + checkMinutes + 'M</Interval></Repetition><StartBoundary>2026-01-01T00:' + minute
+      + '<Triggers><TimeTrigger><Repetition><Interval>PT' + CHECK_MINUTES + 'M</Interval></Repetition><StartBoundary>2026-01-01T00:' + minute
       + ':00</StartBoundary></TimeTrigger></Triggers><Settings><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>'
       + '<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable></Settings>'
       + '<Actions><Exec><Command>conhost.exe</Command><Arguments>'
@@ -977,7 +962,7 @@ function register(deferReload = false) {
       fs.writeFileSync(file('task.xml'), '\ufeff' + task, 'utf16le');
       const made = spawnSync(schtasksBin(), ['/Create', '/F', '/TN', TASK, '/XML', file('task.xml')], { windowsHide: true });
       if (made.status === 0) save(file('task'), task);
-      else console.error('Warning: Windows Task Scheduler could not register the ' + checkMinutes + '-minute background check (status ' + made.status + ').');
+      else console.error('Warning: Windows Task Scheduler could not register the ' + CHECK_MINUTES + '-minute background check (status ' + made.status + ').');
     }
   }
   return null;
@@ -1022,7 +1007,11 @@ function node() {
 }
 
 async function setUp() {
-  if (!CONFIG.url) return console.error('Use the file that the family bot sent you.');
+  if (!CONFIG.url || !relayBase || !relayToken) {
+    console.error('Use the file that the family bot sent you.');
+    process.exitCode = 1;
+    return;
+  }
   warnNoSqlite();
   const hooks = readHooks();
   fs.mkdirSync(DIR, { recursive: true });

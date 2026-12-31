@@ -66,12 +66,12 @@ def show_person(use, code, person):
 
 
 def show_lateness(bot):
-    """The relay keeps the reports of the last 12 hours. Below 0, the clock of a computer is ahead."""
-    base, token = f.active_relay(bot)
+    """The relay keeps the reports of the last 24 hours. Below 0, the clock of a computer is ahead."""
     try:
-        messages = f.relay_poll(base, list(bot["people"]), "12h", token) if bot["people"] else []
-    except f.OFFLINE as error:
-        return print("relay could not be read:", type(error).__name__, getattr(error, "code", ""))
+        base, token = f.active_relay(bot)
+        messages = f.relay_poll(base, list(bot["people"]), "24h", token) if bot["people"] else []
+    except (*f.OFFLINE, RuntimeError, ValueError) as error:
+        return print("relay could not be read:", type(error).__name__, getattr(error, "code", "") or error)
     late = collections.Counter()
     for message in messages:
         try:
