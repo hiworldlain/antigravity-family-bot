@@ -48,7 +48,7 @@ Tell the agent what its job is. Copy `agent/SOUL.md` from this repository to `~/
 
 **3. Make the bot.** In Telegram, send `/newbot` to [@BotFather](https://t.me/BotFather) and follow the steps. Copy the token it gives you, and keep it private. Don't use your own Hermes bot, and don't put this token into Hermes.
 
-**4. (Optional) Deploy your own private relay.** By default the counters and the bot talk through [ntfy.sh](https://ntfy.sh), which allows 250 messages a day per home IP. To run your own authenticated relay with no 250/day limit on Google Cloud's free Starter Tier (Cloud Run + Firestore — 24-hour message retention, 32 KB payloads, up to 5,000 posts/topic/day, and faster 2-minute counter checks), deploy `relay/`:
+**4. Deploy your private relay.** The counters and the bot communicate through your own authenticated relay on Google Cloud's free Starter Tier (Cloud Run + Firestore — 24-hour message retention, 32 KB payloads, up to 5,000 posts/topic/day, and 2-minute counter checks):
 
 ```
 ./relay/deploy.sh
@@ -56,13 +56,13 @@ Tell the agent what its job is. Copy `agent/SOUL.md` from this repository to `~/
 
 It prints an unclaimed `https://...run.app#<claim_secret>` line protected by a one-time claim secret. Leave it unclaimed until the next step so only your Mac generates and holds the bearer token. Re-running `./relay/deploy.sh` later updates the relay code in place without rotating `CLAIM_SECRET` or requiring a re-claim.
 
-**5. Switch it on.** Paste the Telegram bot token (and your `URL#secret` from `deploy.sh`, or leave it blank for `ntfy.sh`) into the boxes that open:
+**5. Switch it on.** Paste the Telegram bot token and the `URL#secret` line from `deploy.sh` into the boxes that open:
 
 ```
 python3 family_limit.py setup
 ```
 
-When you paste `URL#secret`, `setup` generates a random bearer token on your Mac, claims the relay once (saving only its SHA-256 hash in Firestore), and stores the URL and bearer token in `bot.json` (`0600`). Once claimed, `/_claim` refuses all further requests; if the token is ever exposed, delete the `relay/config` document in the Firestore console, remove `"relay"` from `bot.json`, re-run `CLAIM_SECRET=<new-secret> ./relay/deploy.sh` (or use your saved secret), and run `setup` again. To keep the two plan files somewhere else than in your home folder, write the place after `setup`, such as `setup ~/family/family-plan.md`. Don't use Documents, Desktop or Downloads, because macOS can keep background programs out of those.
+`setup` generates a random bearer token on your Mac, claims the relay once (saving only its SHA-256 hash in Firestore), and stores the URL and bearer token in `bot.json` (`0600`). Running `python3 family_limit.py setup` later for upgrades reuses your saved relay without asking again; use `python3 family_limit.py setup --relay` when you want to switch to a new relay. Once claimed, `/_claim` refuses all further requests. If a token is ever exposed, either deploy a fresh relay service/URL and switch seamlessly with `setup --relay`, or reset the existing relay in place by deleting `relay/config` in Firestore, re-running `CLAIM_SECRET=<new-secret> ./relay/deploy.sh`, running `setup --relay`, tapping **Yes, send it** in Telegram when prompted, and re-sending `/counter` (existing counters cannot auto-update over a revoked token on the same URL). To keep the two plan files somewhere else than in your home folder, write the place after `setup`, such as `setup ~/family/family-plan.md`. Don't use Documents, Desktop or Downloads, because macOS can keep background programs out of those.
 
 **6. Open the link that it prints and tap Start.** The bot knows you from Hermes' own list of allowed users, `TELEGRAM_ALLOWED_USERS` in `~/.hermes/.env`. The first one there must be you.
 
@@ -99,7 +99,7 @@ Then each person does this:
 
 1. Tap **Join** under the bot's message in the group, press **Start** and choose their name. The bot tells you who has joined. Only people in the group can do this. If the button is far up, write `/join` in the group to get it again. For someone else, `/usage` shows you a private link that works for one person.
 2. On each computer where they use Antigravity, also if it is only controlled from a phone, save the `family-counter.js` file from the bot in Downloads, and paste the one line that the bot sends into Terminal or PowerShell. Nothing else has to be installed, because it uses the Node.js inside Antigravity.
-3. Restart Antigravity (you can delete the downloaded `family-counter.js` copy afterward, since it holds your private token and has been copied into `~/.family-counter`). A Mac also says that software from Google can run in the background. That is the counter, which checks local Antigravity logs every 2 minutes on your own relay (every 5 minutes on `ntfy.sh`), sending nothing when idle, and checks for signed updates once an hour.
+3. Restart Antigravity (you can delete the downloaded `family-counter.js` copy afterward, since it holds your private token and has been copied into `~/.family-counter`). A Mac also says that software from Google can run in the background. That is the counter, which checks local Antigravity logs every 2 minutes, sending nothing when idle, and checks for signed updates once an hour.
 
 They can send the bot `/usage` to see their share, and `/counter` to get the file and the line again. To take the counter off a computer: run `~/.family-counter/run remove` in Terminal on a Mac, or `& "$HOME\.family-counter\run.cmd" remove` in PowerShell on Windows. Someone who only has the `agy` command, without the app, needs [Node.js](https://nodejs.org) and runs `node ~/Downloads/family-counter.js`. Node.js 18 is enough to count. From 22.13 on, the counter also reads SQLite `gen_metadata` directly and notices when it is broken.
 
@@ -135,11 +135,11 @@ Google reports how much of each weekly quota (`gemini-weekly` and `3p-weekly`) i
   Each step is recorded with its reason in `family-usage.md` and in `bot.log`.
 - **It is an estimate.** The total is Google's, but each person's part is worked out from the tokens.
 - **The pause works on trust.** It covers only the models whose Pros are used up. To end it early, give the person more Pros. Someone who takes the counter off is not paused, and their use is charged to the others (see above). If the counter has a problem, Antigravity carries on as normal.
-- **What people write in Antigravity stays private.** The counter reads only the model name, timestamp, and token counts from Antigravity's local SQLite `gen_metadata` records (with `transcript_full.jsonl` fallback). It sends only those numbers plus a random computer ID, OS, version, and health state through your own authenticated relay (or [ntfy.sh](https://ntfy.sh)) under a long random topic, flushing promptly when a turn ends.
+- **What people write in Antigravity stays private.** The counter reads only the model name, timestamp, and token counts from Antigravity's local SQLite `gen_metadata` records (with `transcript_full.jsonl` fallback). It sends only those numbers plus a random computer ID, OS, version, and health state through your private authenticated relay under a long random topic, flushing promptly when a turn ends.
 
 ## Broken counters and new versions
 
-Every 2 minutes on your own relay (every 5 minutes on `ntfy.sh`), each counter checks local Antigravity conversation databases (including active sessions) to catch any turns that hooks missed, compares how many requests Antigravity recorded with how many were counted, and sends nothing over the network when idle (checking once an hour for signed counter updates):
+Every 2 minutes, each counter checks local Antigravity conversation databases (including active sessions) to catch any turns that hooks missed, compares how many requests Antigravity recorded with how many were counted, and sends nothing over the network when idle (checking once an hour for signed counter updates):
 
 | Did Antigravity work? | Was it counted? | What you hear |
 | --- | --- | --- |
@@ -153,7 +153,7 @@ The bot writes to you once about each problem, and only to you. It needs about 3
 
 **When there is a new version of the counter,** put it on this computer with `git pull` and the setup. You can try it on your own computers first, because `/counter` gives you the newest one and everyone else the last one that you released. The bot then asks you if it should go to everyone. After you tap **Yes, send it**, each computer takes it within about an hour. It checks that the version was signed on your computer, tries it, and keeps the old one if it doesn't work. The key for that is made in the setup and never leaves your computer.
 
-**To move existing counters from `ntfy.sh` to your own relay,** deploy `./relay/deploy.sh`, run `git pull` and `python3 family_limit.py setup`, and paste the `URL#secret` line printed by `deploy.sh` to claim it. Next, tap **Yes, send it** in Telegram when the bot asks to release the signed counter update. Each family computer verifies the signature, tests the new relay connection, and switches over automatically—nobody in the family has to run anything by hand. As soon as all active computers have reported on the new relay (keeping a 30-day grace window for offline or legacy counters, or end early anytime with `/donemove`), the bot reads `ntfy.sh` one final time for them and stops polling `ntfy.sh`. `/usage` shows the live move progress until every computer has moved.
+**To move existing counters to a new self-hosted relay** (for example, when changing Google Cloud projects or regions), deploy the new relay with `./relay/deploy.sh`, run `python3 family_limit.py setup --relay`, and paste the new `URL#secret` line printed by `deploy.sh` to claim it. Next, tap **Yes, send it** in Telegram when the bot asks to release the signed counter update. Keep the old relay running while family computers verify the signature, test the new relay connection, and switch over automatically—nobody in the family has to run anything by hand. As soon as all active computers have reported on the new relay (keeping a 30-day grace window for offline computers, or end early anytime with `/donemove`), the bot reads the old relay one final time for them and stops polling it. `/usage` shows the live move progress until every computer has moved.
 
 **To move the bot to another computer,** copy the whole folder `~/.hermes/profiles/family-agent/family-limit` and the plan file, and run the setup there. Without that folder, everyone has to join and set up the counter again.
 
@@ -175,6 +175,7 @@ Commands and numbers are answered by the script, without AI. Every other message
 | See if the bot runs | `launchctl print gui/$(id -u)/family-limit.bot` |
 | Read its problems | `cat ~/.hermes/profiles/family-agent/family-limit/bot.log` |
 | Update it, or use a new token | `git pull`, then `python3 family_limit.py setup` |
+| Move to a new relay | Deploy new relay with `./relay/deploy.sh`, then `python3 family_limit.py setup --relay` |
 | Go back to an older version | `git checkout` that version, then `python3 family_limit.py setup`. Shares that were already charged stay. |
 | See how well the split works | `python3 tools/diagnose_bot.py`. It prints numbers and models, but no names. |
 
@@ -210,7 +211,7 @@ To fix something yourself, fork the repository, make the change, run the tests a
 - `agent/SOUL.md`: the instructions for `family-agent`
 - `counter/family-counter.js`: the counter for each person's computers
 - `tools/`: scripts that only read, to check the split (`diagnose_bot.py`), how finely Google's quota moves (`sample_quota.py`) and which token numbers Antigravity writes down (`token_fields.js`)
-- `relay/`: optional self-hosted authenticated relay for Google Cloud Run + Firestore (`main.py`, `deploy.sh`, `firestore.rules`)
+- `relay/`: self-hosted authenticated relay for Google Cloud Run + Firestore (`main.py`, `deploy.sh`, `firestore.rules`)
 - `test/test_family_limit.py`, `test/test_shares.py`, `test/test_relay.py`, `test/run_parallel.py`: the tests. Run them with `python3 test/run_parallel.py` (or `python3 -m unittest discover test`). They need Node.js.
 
 ## Contributors

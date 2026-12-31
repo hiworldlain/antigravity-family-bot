@@ -34,11 +34,17 @@ RESET = "2030-01-02T06:09:09Z"
 
 
 class Internet(BaseHTTPRequestHandler):
-    """Stand-ins for Telegram's Bot API, with one bot, and for ntfy.sh."""
+    """Stand-ins for Telegram's Bot API, with one bot, and for a self-hosted authenticated relay."""
 
-    def do_GET(self):  # Counters ask for the last "12h" or "latest", and get matching messages here.
-        self.server.ntfy_gets += 1
+    def _authorized(self):
+        return self.headers.get("Authorization") == f"Bearer {self.server.relay_token}"
+
+    def do_GET(self):  # Counters ask for the last "24h" or "latest", and get matching messages here.
+        if not self._authorized():
+            return self.reply(401, '{"error":"unauthorized"}')
+        self.server.relay_gets += 1
         topics, since = re.fullmatch(r"/(.+)/json\?poll=1&since=(latest|all|\d+h?)", self.path).groups()
+        self.server.relay_sinces.append(since)
         wanted = topics.split(",")
         if since == "latest":
             by_topic = {m["topic"]: m for m in self.server.relayed if m["topic"] in wanted}
@@ -50,8 +56,13 @@ class Internet(BaseHTTPRequestHandler):
         self.reply(200, "".join(json.dumps(m) + "\n" for m in found))
 
     def do_POST(self):
-        server, body = self.server, self.rfile.read(int(self.headers["Content-Length"])).decode()
+        raw = self.rfile.read(int(self.headers["Content-Length"]))
+        server, body = self.server, raw.decode()
         if not self.path.startswith("/bot"):
+            if not self._authorized():
+                return self.reply(401, '{"error":"unauthorized"}')
+            if len(raw) > 32768:
+                return self.reply(413, '{"error":"payload_too_large"}')
             if server.closed:
                 return self.reply(500, "{}")
             server.relayed.append({"id": f"m{len(server.relayed)}", "time": int(time.time()), "event": "message",
@@ -188,9 +199,14 @@ class FamilyLimitTest(unittest.TestCase):
         self.quota(1, 1)
         web = self.web = ThreadingHTTPServer(("127.0.0.1", 0), Internet)
         web.token, web.updates, web.sent, web.other, web.blocked, web.relayed, web.files = "7:new", [], [], [], {}, [], {}
-        web.members, web.buttons, web.closed, web.on_relay, web.ntfy_gets = [], [], False, None, 0
+        web.members, web.buttons, web.closed, web.on_relay = [], [], False, None
+        web.relay_token, web.relay_gets, web.relay_sinces = "test-relay-token-0123456789", 0, []
         web.handle_error = lambda *args: None  # The service hangs up when the test stops it.
         serve(self, web)
+
+    def make_relay(self, claim_secret=""):
+        server = relay_main.create_server("127.0.0.1", 0, store=relay_main.MemoryStore(), claim_secret=claim_secret)
+        return server, serve(self, server)
 
     @functools.cached_property
     def own_relay_url(self):
@@ -224,11 +240,13 @@ class FamilyLimitTest(unittest.TestCase):
     def env(self):
         url = f"http://127.0.0.1:{self.web.server_port}"
         return {**self.host_env(self.home), "PATH": self.sys_path(), "TZ": "Asia/Kolkata", "PYTHONDONTWRITEBYTECODE": "1",
-                "FAMILY_LIMIT_TELEGRAM": url, "FAMILY_LIMIT_RELAY": url, "FAMILY_LIMIT_CHECK_SECONDS": "9999"}
+                "FAMILY_LIMIT_TELEGRAM": url, "FAMILY_LIMIT_RELAY": url,
+                "FAMILY_LIMIT_RELAY_TOKEN": self.web.relay_token, "FAMILY_LIMIT_CHECK_SECONDS": "9999"}
 
     def own_env(self, home=None):
         target = Path(home or self.home)
-        return {k: v for k, v in {**self.env(), **self.host_env(target)}.items() if k != "FAMILY_LIMIT_RELAY"}
+        return {k: v for k, v in {**self.env(), **self.host_env(target)}.items()
+                if k not in ("FAMILY_LIMIT_RELAY", "FAMILY_LIMIT_RELAY_TOKEN")}
 
     def setup_bot(self, token=""):
         return self.run_python("family_limit.py", "setup", typed=token + "\n")
@@ -383,6 +401,9 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertEqual({p.name for p in self.folder.iterdir()}, {"family_limit.py", "family-counter.js", "bot.json",
                                                                        "update-key.pem", "release.json"})
         self.assertPrivateMode(self.folder / "update-key.pem")
+        rel_prog = self.saved("release.json")["program"]
+        self.assertIn('const RELAY = {"base":', rel_prog)
+        self.assertNotIn("const RELAY = null;", rel_prog)
         in_groups = [b["commands"] for m, b in self.web.other if b.get("scope") == {"type": "all_group_chats"}]
         self.assertEqual([c["command"] for c in in_groups[0]], ["usage"])
 
@@ -1393,10 +1414,11 @@ class FamilyLimitTest(unittest.TestCase):
         self.answers(1)
         self.assertEqual(hook("PreInvocation"), {})
 
+        self.assertIn('const RELAY = {"base":', self.web.files[1])
         plist = self.sam / "Library/LaunchAgents/family-counter.plist"
         if sys.platform == "darwin":
             task = plistlib.loads(plist.read_bytes())
-            self.assertEqual((task["ProgramArguments"][1:], task["StartInterval"]), ([str(self.installed), "check"], 300))
+            self.assertEqual((task["ProgramArguments"][1:], task["StartInterval"]), ([str(self.installed), "check"], 120))
             self.assertIn("bootstrap gui/", (self.sam / "launchctl.log").read_text())
         self.assertIn("Removed", self.node(self.program, "remove"))
         self.assertFalse(plist.exists())
@@ -1539,11 +1561,17 @@ class FamilyLimitTest(unittest.TestCase):
 
         # The counter checks who signed it. Someone who knows the address changes the version, or the program.
         updates = [m for m in self.web.relayed if '"part"' in m["message"]]
-        self.assertGreater(len(updates), 1)
+        self.assertGreaterEqual(len(updates), 1)
+        self.assertLessEqual(len(updates), 2)
+        self.assertTrue(all(len(json.loads(m["message"])["data"]) <= 24000 for m in updates))
+        self.assertTrue(all(len(m["message"].encode("utf-8")) <= 32768 for m in updates))
         true = [m["message"] for m in updates]
         for message in updates:
             message["message"] = message["message"].replace('"version": ', '"version": 1')
+        self.web.relay_sinces.clear()
         self.assertEqual(look(), old)
+        self.assertIn("24h", self.web.relay_sinces)
+        self.assertNotIn("12h", self.web.relay_sinces)
         for message, text in zip(updates, true):
             message["message"] = text
         packed = base64.b64decode("".join(json.loads(text)["data"] for text in true))
@@ -1580,7 +1608,7 @@ class FamilyLimitTest(unittest.TestCase):
 
         # A version that doesn't work changes nothing.
         for broken in ("throw new Error('no');\n" + first, first.replace("await receive(CONFIG.updates, 30000);", "nothing();"),
-                       "const CONFIG = {};\n"):
+                       "const CONFIG = {};\nconst RELAY = null;\n"):
             new_version(broken)
             self.press()
             self.answers(1)
@@ -2179,8 +2207,8 @@ class FamilyLimitTest(unittest.TestCase):
             self.assertNotEqual(healed, "not-hex!")
             xml = (fc / "task.xml").read_bytes().decode("utf-16")
             self.assertNotIn("NaN", xml)
-            self.assertIn("<Interval>PT5M</Interval>", xml)
-            self.assertIn(f"<StartBoundary>2026-01-01T00:{int(healed, 16) % 5:02d}:00</StartBoundary>", xml)
+            self.assertIn("<Interval>PT2M</Interval>", xml)
+            self.assertIn(f"<StartBoundary>2026-01-01T00:{int(healed, 16) % 2:02d}:00</StartBoundary>", xml)
             self.assertTrue((fc / "task").exists())
         self.assertIn("/Create /F /TN family-counter /XML", (self.sam / "schtasks.log").read_text(encoding="utf-8"))
         check_lock.unlink(missing_ok=True)
@@ -2834,7 +2862,10 @@ class FamilyLimitTest(unittest.TestCase):
         self.later(1000)
         self.check()
         code = self.code(1)
+        self.web.relay_sinces.clear()
         out = self.run_python("tools/diagnose_bot.py").stdout
+        self.assertIn("24h", self.web.relay_sinces)
+        self.assertNotIn("12h", self.web.relay_sinces)
         for text in ("== Gemini, in Pros", "locked:capped_anomaly", f"-- {code[:6]} computers [('Mac', 5, 'ok')]",
                      "requests by minutes until they were reported (from 240 on together) {-10: 1, 20: 1}", "drop locked [Gemini]"):
             self.assertIn(text, out)
@@ -3003,7 +3034,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertLess(elapsed, 3.5, f"Stop should flush quickly instead of waiting 15s (took {elapsed:.2f}s)")
         self.assertEqual([r[1:6] for r in all_rows()[before_fast:]], [["gemini-4-pro", 1, 4444, 0, 44]])
 
-        # 5. Idle 5-minute background check with SYNC_MS=3600000 sends zero relay POSTs when nothing changed.
+        # 5. Idle 2-minute background check with SYNC_MS=3600000 sends zero relay POSTs when nothing changed.
         (fc / "synced").write_text("", encoding="utf-8")
         before_relayed = len(self.web.relayed)
         idle_env = {**self.sam_env, "FAMILY_COUNTER_SYNC_MS": "3600000", "FAMILY_COUNTER_IDLE_MS": "120000"}
@@ -3339,142 +3370,163 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertEqual(other_bot["relay"]["url"], guarded_url, "fragment secret is not stored in relay URL")
         self.assertNotIn("deploySecret42", good_sec.stdout + good_sec.stderr + json.dumps(other_bot))
 
-    def test_moves_counters_to_own_relay(self):
-        # 1. Start on legacy ntfy.sh (self.web) with Sam (real counter, RELAY=null) and Kim (second computer on ntfy).
-        service1 = self.start_bot()
+    def test_moves_counters_between_self_hosted_relays(self):
+        # 1. Start on authenticated self-hosted Relay A with Sam (real counter) and Kim (second laptop on Relay A).
+        relay_a, url_a = self.make_relay(claim_secret="secA")
+        relay_b, url_b = self.make_relay(claim_secret="secB")
+        a_hits = {"poll": 0, "publish": 0}
+        orig_a_poll, orig_a_pub = relay_a.store.poll, relay_a.store.publish
+
+        def track_poll(*args, **kwargs):
+            a_hits["poll"] += 1
+            return orig_a_poll(*args, **kwargs)
+
+        def track_pub(*args, **kwargs):
+            a_hits["publish"] += 1
+            return orig_a_pub(*args, **kwargs)
+
+        relay_a.store.poll, relay_a.store.publish = track_poll, track_pub
+
+        self.folder.mkdir(parents=True, exist_ok=True)
+        (self.folder / "update-key.pem").write_bytes(self._shared_key)
+        own_env = self.own_env()
+        self.assertEqual(self.run_python("family_limit.py", "setup",
+                                         typed=f"7:new\n{url_a}#secA\n", env=own_env).returncode, 0)
+        tok_a = self.saved("bot.json")["relay"]["token"]
+        service1 = self.serve_bot(own_env)
+        end = time.time() + 10
+        while (not (self.folder / "use.json").exists() or not self.saved().get("quotas")) and time.time() < end:
+            time.sleep(0.02)
+        self.assertEqual(self.web.sent, [])
         self.add("Sam", 2, 1)
         self.add("Kim", 2, 2)
         self.later(5)
         sam_code, kim_code = self.code(1), self.code(2)
 
-        self.assertIn("const RELAY = null;", self.web.files[1])
+        self.assertIn(f'const RELAY = {json.dumps({"base": url_a, "token": tok_a})};', self.web.files[1])
+        self.assertNotIn("const RELAY = null;", self.web.files[1])
         home = self.computer(since=True, FAMILY_COUNTER_BATCH_MS="50")
 
-        # Sam reports work on fake ntfy; Kim also reports from laptop "kimcomp1" on fake ntfy.
+        # Sam reports work on Relay A; Kim also reports from laptop "kimcomp1" on Relay A.
         chat1 = home / "c1.jsonl"
         self.write(chat1, 0, "gemini-4-pro", 200000, 0, 1000)
         self.assertEqual(self.hook("PostInvocation", chat1, conversationId="c1"), {})
         self.assertEqual(self.hook("Stop", chat1, conversationId="c1"), {})
-        self.wait_for(1)
-        self.report(2, [0, "gemini-4-pro", 1, 100000, 0, 500, "kimrow01"],
-                    computer="kimcomp1", system="Mac", version=100, state="ok")
-        self.check(times=1)
+        end = time.time() + 8
+        while not any(r[3] == 200000 for m in self.own_poll(sam_code, url=url_a, token=tok_a)
+                      for r in json.loads(m["message"])["use"]) and time.time() < end:
+            time.sleep(0.05)
+        self.own_post(kim_code, {"computer": "kimcomp1", "system": "Mac", "version": 100, "state": "ok",
+                                 "use": [[0, "gemini-4-pro", 1, 100000, 0, 500, "kimrow01"]]}, url=url_a, token=tok_a)
+        self.check(times=1, env=own_env)
         self.web.sent.clear()
 
-        # 2. Stop legacy bot service, run setup to claim own_relay, and restart bot using own_relay!
+        # 2. Stop bot, rebind to Relay B via `setup --relay`, and restart bot on Relay B.
         self.stop_bot(service1)
-        own_env = self.own_env()
-        setup_res = self.run_python("family_limit.py", "setup", typed=f"{self.own_relay_url}\n", env=own_env)
+        setup_res = self.run_python("family_limit.py", "setup", "--relay", typed=f"{url_b}#secB\n", env=own_env)
         self.assertEqual(setup_res.returncode, 0, setup_res.stderr)
         bot_cfg = self.saved("bot.json")
+        self.assertEqual(bot_cfg["relay"]["url"], url_b)
+        tok_b = bot_cfg["relay"]["token"]
+        self.assertNotEqual(tok_b, tok_a)
         self.serve_bot(own_env)
 
-        # Startup check of service2 on own_relay: starts move for Sam & Kim AND asks owner to approve the new relay-embedded counter!
+        # Startup check on Relay B creates use["move"] (with tok_a) and prompts owner to approve the new counter.
         prompt_msgs = self.answers(1)
         self.assertEqual(prompt_msgs[0][0], OWNER)
         self.assertIn("A new version of the counter is ready. Shall I send it to everyone?", prompt_msgs[0][1])
+        move_state = self.saved()["move"]
+        self.assertEqual((move_state["from"], move_state["token"]), (url_a, tok_a))
 
         self.say(OWNER, "/usage")
         usage_mid0 = self.answers(1)[0][1]
         self.assertIn("Moving to the new relay: 0 of 2 computers moved", usage_mid0)
         self.assertIn("not yet", usage_mid0)
 
-        # 3. Pause mirroring during migration: Sam hits 100% of Sam's 2 Pros (10% of plan) while unmoved.
+        # 3. Pause mirroring during migration: Sam hits 100% of Sam's 2 Pros (10% of plan) while still on Relay A.
         sam_comp = json.loads((home / ".family-counter/reported").read_text())["computer"]
-        self.report(1, [0, "gemini-4-pro", 4, 1800000, 0, 0, "sampause"],
-                    computer=sam_comp, system="Linux", version=100, state="ok")
+        self.own_post(sam_code, {"computer": sam_comp, "system": "Linux", "version": 100, "state": "ok",
+                                 "use": [[0, "gemini-4-pro", 4, 1800000, 0, 0, "sampause"]]}, url=url_a, token=tok_a)
         self.check(0.85, 1.0, times=5, env=own_env)
         self.later(1000)
         self.check(0.85, 1.0, times=1, env=own_env)
         self.web.sent.clear()
-        # Both own_relay AND legacy ntfy received Sam's pause!
-        own_pauses = self.own_poll(f"{sam_code}-pause", since="latest")
-        self.assertEqual(len(own_pauses), 1)
-        self.assertIn("gemini", json.loads(own_pauses[0]["message"]))
-        self.assertIn("gemini", self.pause(1))
+        # Both Relay B AND Relay A received Sam's pause!
+        pauses_b = self.own_poll(f"{sam_code}-pause", since="latest", url=url_b, token=tok_b)
+        pauses_a = self.own_poll(f"{sam_code}-pause", since="latest", url=url_a, token=tok_a)
+        self.assertEqual(len(pauses_b), 1)
+        self.assertEqual(len(pauses_a), 1)
+        self.assertIn("gemini", json.loads(pauses_b[0]["message"]))
+        self.assertIn("gemini", json.loads(pauses_a[0]["message"]))
 
-        # 4. Owner approves the signed release -> bot offers it on BOTH own_relay and legacy ntfy.
+        # 4. Owner approves the signed release -> bot offers it (at 24 KB chunks) on BOTH Relay B and Relay A.
         self.press(query_id="rel1")
         self.assertIn("The new counter is out", self.answers(1)[0][1])
         self.check(times=1, env=own_env)
-        self.assertGreater(len(self.own_poll(bot_cfg["updates"])), 0)
-        self.assertTrue(any(m["topic"] == bot_cfg["updates"] for m in self.web.relayed))
+        offers_b = self.own_poll(bot_cfg["updates"], url=url_b, token=tok_b)
+        offers_a = self.own_poll(bot_cfg["updates"], url=url_a, token=tok_a)
+        self.assertTrue(1 <= len(offers_b) <= 2, len(offers_b))
+        self.assertEqual(len(offers_a), len(offers_b))
 
-        # 5. Sam's counter runs check -> downloads signed update from ntfy, verifies signature + works() against own_relay,
-        # installs it, and immediately reports to own_relay with Bearer auth!
-        ntfy_sam_before = len([m for m in self.web.relayed if m["topic"] == sam_code])
+        # 5. Sam's counter runs check -> downloads signed update from Relay A (with tok_a), verifies signature + works()
+        # against Relay B (with tok_b), installs it, and immediately reports to Relay B!
+        a_sam_before = len(self.own_poll(sam_code, url=url_a, token=tok_a))
         self.node(self.installed, "check")
         end = time.time() + 8
-        while not self.own_poll(sam_code) and time.time() < end:
+        while not self.own_poll(sam_code, url=url_b, token=tok_b) and time.time() < end:
             time.sleep(0.05)
-        self.assertGreater(len(self.own_poll(sam_code)), 0, "updated counter immediately reports to own_relay")
-        self.assertIn(f'"base": "{self.own_relay_url}"', self.installed.read_text(encoding="utf-8"))
+        self.assertGreater(len(self.own_poll(sam_code, url=url_b, token=tok_b)), 0,
+                           "updated counter immediately reports to Relay B")
+        updated_src = self.installed.read_text(encoding="utf-8")
+        self.assertIn(f'"base": "{url_b}"', updated_src)
+        self.assertIn(f'"token": "{tok_b}"', updated_src)
 
-        # Sam does new work after moving -> goes ONLY to own_relay, never ntfy!
+        # Sam does new work after moving -> goes ONLY to Relay B, never Relay A!
         chat2 = home / "c2.jsonl"
         self.write(chat2, 0, "gemini-4-pro", 300000, 0, 1500)
         self.assertEqual(self.hook("PostInvocation", chat2, conversationId="c2"), {})
         self.assertEqual(self.hook("Stop", chat2, conversationId="c2"), {})
         end = time.time() + 8
-        while not any(r[3] == 300000 for m in self.own_poll(sam_code) for r in json.loads(m["message"])["use"]) and time.time() < end:
+        while not any(r[3] == 300000 for m in self.own_poll(sam_code, url=url_b, token=tok_b)
+                      for r in json.loads(m["message"])["use"]) and time.time() < end:
             time.sleep(0.05)
-        self.assertEqual(len([m for m in self.web.relayed if m["topic"] == sam_code]), ntfy_sam_before,
-                         "moved counter never posts to ntfy.sh again")
+        self.assertEqual(len(self.own_poll(sam_code, url=url_a, token=tok_a)), a_sam_before,
+                         "moved counter never posts to Relay A again")
 
-        # Next bot check sees Sam moved (1 of 2), queues Sam for final ntfy drain read, while Kim is still unmoved.
+        # Next bot check sees Sam moved (1 of 2), queues Sam for final Relay A drain read, while Kim is still unmoved.
         self.check(times=1, env=own_env)
         self.web.sent.clear()
         self.say(OWNER, "/usage")
         self.assertIn("Moving to the new relay: 1 of 2 computers moved (Kim's Mac not yet).", self.answers(1)[0][1])
 
-        # Simulate one in-flight straggler row + one duplicate row ID ("sampause") landing on ntfy for Sam before final drain!
-        self.report(1, [0, "gemini-4-pro", 1, 100000, 0, 500, "strag001"],
-                    [0, "gemini-4-pro", 4, 1800000, 0, 0, "sampause"],
-                    computer=sam_comp, system="Linux", version=100, state="ok")
+        # Simulate one in-flight straggler row + one duplicate row ID ("sampause") landing on Relay A for Sam before final drain!
+        self.own_post(sam_code, {"computer": sam_comp, "system": "Linux", "version": 100, "state": "ok",
+                                 "use": [[0, "gemini-4-pro", 1, 100000, 0, 500, "strag001"],
+                                         [0, "gemini-4-pro", 4, 1800000, 0, 0, "sampause"]]}, url=url_a, token=tok_a)
 
-        # Kim's laptop now moves and reports on own_relay.
+        # Kim's laptop now moves and reports on Relay B.
         self.own_post(kim_code, {"computer": "kimcomp1", "system": "Mac", "version": 9999999999, "state": "ok",
-                                 "use": [[0, "gemini-4-pro", 1, 50000, 0, 250, "kimrow02"]]})
+                                 "use": [[0, "gemini-4-pro", 1, 50000, 0, 250, "kimrow02"]]}, url=url_b, token=tok_b)
 
-        # Round N+1 drains Sam's final ntfy straggler and moves Kim to final_read; Round N+2 drains Kim and deletes use["move"]!
+        # Round N+1 drains Sam's final Relay A straggler and moves Kim to final_read; Round N+2 drains Kim and deletes use["move"]!
         self.check(times=2, env=own_env)
         use_done = self.saved()
         self.assertNotIn("move", use_done, "migration state removed once final reads complete")
 
-        # Verify zero further ntfy.sh requests after cutover!
-        ntfy_gets_after, ntfy_posts_after = self.web.ntfy_gets, len(self.web.relayed)
+        # Verify zero further Relay A requests after cutover!
+        a_hits_after = dict(a_hits)
         self.check(times=2, env=own_env)
-        self.assertEqual(self.web.ntfy_gets, ntfy_gets_after, "bot never polls ntfy.sh again after move finishes")
-        self.assertEqual(len(self.web.relayed), ntfy_posts_after, "bot never posts to ntfy.sh again after move finishes")
+        self.assertEqual(a_hits, a_hits_after, "bot never polls or posts to Relay A again after move finishes")
 
         self.web.sent.clear()
         self.say(OWNER, "/usage")
         self.assertNotIn("Moving to the new relay", self.answers(1)[0][1])
 
         # Verify exact token totals (zero lost rows across cutover, zero double-counted rows):
-        # Sam: 200k (c1 on ntfy) + 1800k (sampause once, deduped!) + 300k (c2 on own_relay) + 100k (strag001 on ntfy) = 2,400,000!
-        # Kim: 100k (kimrow01 on ntfy) + 50k (kimrow02 on own_relay) = 150,000!
+        # Sam: 200k (c1 on A) + 1800k (sampause once, deduped!) + 300k (c2 on B) + 100k (strag001 on A) = 2,400,000!
+        # Kim: 100k (kimrow01 on A) + 50k (kimrow02 on B) = 150,000!
         self.assertEqual(use_done["people"][sam_code]["tokens"]["Gemini"]["gemini-4-pro"][1], 2_400_000)
         self.assertEqual(use_done["people"][kim_code]["tokens"]["Gemini"]["gemini-4-pro"][1], 150_000)
-
-        # 6. Move again from authenticated own_relay to a second authenticated relay2 (verifies move["token"] auth).
-        relay2_url = serve(self, relay_main.create_server("127.0.0.1", 0, store=relay_main.MemoryStore()))
-        (self.folder / "bot.json").write_text(json.dumps({k: v for k, v in self.saved("bot.json").items() if k != "relay"}))
-        self.assertEqual(self.run_python("family_limit.py", "setup", typed=f"{relay2_url}\n", env=own_env).returncode, 0)
-        self.check(times=1, env=own_env)
-        self.assertIn("A new version of the counter is ready", self.answers(1)[0][1])
-        self.assertEqual(len(self.own_poll(f"{sam_code}-pause", since="latest")), 1, "pause mirrored to relay2")
-        self.press(query_id="rel2")
-        self.assertIn("The new counter is out", self.answers(1)[0][1])
-        self.check(times=1, env=own_env)
-        self.node(self.installed, "check")
-        end = time.time() + 8
-        while not self.own_poll(sam_code) and time.time() < end:
-            time.sleep(0.05)
-        self.assertIn(f'"base": "{relay2_url}"', self.installed.read_text(encoding="utf-8"))
-        self.own_post(kim_code, {"computer": "kimcomp1", "system": "Mac", "version": 10000000001, "state": "ok", "use": []})
-        self.check(times=2, env=own_env)
-        self.assertNotIn("move", self.saved(), "authenticated-to-authenticated relay move finishes cleanly")
 
     def test_counter_own_relay_send_limits(self):
         # Claim own_relay and install a counter directly configured with RELAY = {"base", "token"}.
@@ -3496,7 +3548,7 @@ class FamilyLimitTest(unittest.TestCase):
         def own_rows():
             return [row for m in self.own_poll(sam_code) for row in json.loads(m["message"])["use"]]
 
-        # Even after 250 sends today (above ntfy's 180/220 slowdown), own_relay still flushes fast (< 3.5s, not 600s)!
+        # Well below the unified 5,000/day cap: even after 250 sends today, the counter flushes fast (< 3.5s, not 600s)!
         today = time.strftime("%Y-%m-%d", time.gmtime())
         (fc / "sent").write_text(f"{today} 250", encoding="utf-8")
         chat = home / "fast_own.jsonl"
@@ -3508,7 +3560,7 @@ class FamilyLimitTest(unittest.TestCase):
         while (not own_rows() or (fc / "send.lock").exists()) and time.time() < end:
             time.sleep(0.05)
         elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 3.5, f"own-relay counter must stay fast past 220/day (took {elapsed:.2f}s)")
+        self.assertLess(elapsed, 3.5, f"counter must stay fast under 5000/day cap (took {elapsed:.2f}s)")
         self.assertEqual([r[1:6] for r in own_rows()], [["gemini-4-pro", 1, 7777, 0, 77]])
         self.assertEqual((fc / "sent").read_text(encoding="utf-8"), f"{today} 251")
 
@@ -3519,31 +3571,47 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertEqual(self.hook("PreInvocation", chat, conversationId="own2"), {}, "latest {} pause lifts local pause")
 
     def test_counter_installed_during_move_is_polled(self):
-        # Start on legacy relay with ZERO counters installed yet, then switch to own_relay.
-        self.stop_bot(self.start_bot())
-
+        # Start on self-hosted Relay A with ZERO counters installed yet, then switch to Relay B via `setup --relay`.
+        _, url_a = self.make_relay(claim_secret="secA")
+        _, url_b = self.make_relay(claim_secret="secB")
+        self.folder.mkdir(parents=True, exist_ok=True)
+        (self.folder / "update-key.pem").write_bytes(self._shared_key)
         own_env = self.own_env()
-        setup_res = self.run_python("family_limit.py", "setup", typed=f"{self.own_relay_url}\n", env=own_env)
+        self.assertEqual(self.run_python("family_limit.py", "setup",
+                                         typed=f"7:new\n{url_a}#secA\n", env=own_env).returncode, 0)
+        tok_a = self.saved("bot.json")["relay"]["token"]
+        service1 = self.serve_bot(own_env)
+        end = time.time() + 10
+        while (not (self.folder / "use.json").exists() or not self.saved().get("quotas")) and time.time() < end:
+            time.sleep(0.02)
+        self.stop_bot(service1)
+
+        setup_res = self.run_python("family_limit.py", "setup", "--relay", typed=f"{url_b}#secB\n", env=own_env)
         self.assertEqual(setup_res.returncode, 0, setup_res.stderr)
+        tok_b = self.saved("bot.json")["relay"]["token"]
         self.serve_bot(own_env)
 
-        # Startup check asks owner to approve the new relay-embedded counter; owner has NOT approved yet.
+        # Startup check asks owner to approve the Relay B counter; owner has NOT approved yet.
         self.assertIn("A new version of the counter is ready", self.answers(1)[0][1])
 
-        # Pat joins DURING the move window before the owner approves the release.
+        # Pat joins DURING the move window before the owner approves the release -> gets Relay A's released counter.
         self.add("Pat", 5, 1)
         self.later(10)
         pat_code = self.code(1)
-        self.assertIn("const RELAY = null;", self.web.files[1])
-        self.assertIn(f"http://127.0.0.1:{self.web.server_port}/{pat_code}", self.web.files[1])
+        self.assertIn(f'const RELAY = {json.dumps({"base": url_a, "token": tok_a})};', self.web.files[1])
+        self.assertNotIn("const RELAY = null;", self.web.files[1])
+        self.assertIn(f"{url_a}/{pat_code}", self.web.files[1])
         home = self.computer("pat", since=True, FAMILY_COUNTER_BATCH_MS="150")
 
-        # Pat works while still on the legacy relay -> usage must be polled and attributed to Pat (zero Unknown!).
+        # Pat works while still on Relay A -> usage must be polled (with tok_a) and attributed to Pat (zero Unknown!).
         chat = home / "pat1.jsonl"
         self.write(chat, 0, "gemini-4-pro", 800000, 0, 2000)
         self.assertEqual(self.hook("PostInvocation", chat, conversationId="pat1"), {})
         self.assertEqual(self.hook("Stop", chat, conversationId="pat1"), {})
-        self.wait_for(1)
+        end = time.time() + 8
+        while not any(r[3] == 800000 for m in self.own_poll(pat_code, url=url_a, token=tok_a)
+                      for r in json.loads(m["message"])["use"]) and time.time() < end:
+            time.sleep(0.05)
 
         self.check(0.90, 1.0, times=5, env=own_env)
         self.later(4000)
@@ -3553,16 +3621,16 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertAlmostEqual(mid_use["people"][pat_code]["used"]["Gemini"], 0.10, places=6)
         self.assertAlmostEqual(mid_use["quotas"]["Gemini"]["unknown"], 0.0, places=6)
 
-        # Now owner approves the release -> offered on legacy relay -> Pat's counter updates and moves to own_relay.
+        # Now owner approves the release -> offered on Relay A -> Pat's counter updates and moves to Relay B.
         self.press(query_id="rel_pat")
         self.assertIn("The new counter is out", self.answers(1)[0][1])
         self.check(times=1, env=own_env)
         self.node(self.installed, "check")
 
         end = time.time() + 8
-        while not self.own_poll(pat_code) and time.time() < end:
+        while not self.own_poll(pat_code, url=url_b, token=tok_b) and time.time() < end:
             time.sleep(0.05)
-        self.assertGreater(len(self.own_poll(pat_code)), 0)
+        self.assertGreater(len(self.own_poll(pat_code, url=url_b, token=tok_b)), 0)
 
         self.check(times=2, env=own_env)
         self.assertNotIn("move", self.saved())
@@ -3715,7 +3783,7 @@ print("LOCK_OK")
         entries = (mac_home / "lc.log").read_text(encoding="utf-8").splitlines()
         self.assertTrue(any(line.startswith("bootout gui/") for line in entries), entries)
         self.assertGreaterEqual(sum(1 for line in entries if line.startswith("bootstrap gui/")), 2, entries)
-        self.assertEqual(plistlib.loads(plist.read_bytes())["StartInterval"], 300)
+        self.assertEqual(plistlib.loads(plist.read_bytes())["StartInterval"], 120)
 
     def test_counter_windows_casing_batching_lock_safety_and_pause_retention(self):
         self.install_counter()
@@ -3788,21 +3856,21 @@ print("LOCK_OK")
         self.assertEqual((sum(r[2] for r in multi_sent), sum(r[3] for r in multi_sent), sum(r[5] for r in multi_sent)), (5, 21000, 21))
         self.assertIn(2, dict(json.loads((fc / "chat-multi").read_text(encoding="utf-8")).get("stepTs") or []))
 
-        # 3. HTTP 413 byte-budget batching: 45 long rows split into <= 4096-byte POSTs cleanly.
+        # 3. 28,000-byte payload budget batching: 190 long rows (> 28 KB, < 200 rows) split into <= 28,000-byte POSTs cleanly.
         posted_sizes = []
         self.web.on_relay = lambda _topic, body: posted_sizes.append(len(body.encode("utf-8")))
         try:
             now_min = round(time.time() / 60, 2)
-            lines = [json.dumps([now_min - i * 0.01, f"gemini-4-very-long-model-name-bucket-{i:03d}"[:40],
-                                 12345, 1234567890, 9876543210, 123456789, f"b{i:07x}"]) for i in range(45)]
+            lines = [json.dumps([now_min - i * 0.01, f"gemini-4-very-long-model-name-bucket-{i:03d}-{'x' * 80}",
+                                 12345, 1234567890, 9876543210, 123456789, f"b{i:07x}"]) for i in range(190)]
             (fc / "sending.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
             before_rows = len(self.all_rows())
             self.drain_send()
         finally:
             self.web.on_relay = None
         self.assertGreaterEqual(len(posted_sizes), 2, posted_sizes)
-        self.assertTrue(all(sz <= 4096 for sz in posted_sizes), posted_sizes)
-        self.assertEqual(len(self.all_rows()[before_rows:]), 45)
+        self.assertTrue(all(sz <= 28000 for sz in posted_sizes), posted_sizes)
+        self.assertEqual(len(self.all_rows()[before_rows:]), 190)
         self.assertEqual((fc / "sending.txt").read_text(encoding="utf-8"), "")
 
         # 4. Deterministic addUp() IDs: surviving moving.txt re-drained twice creates zero duplicate rows in sending.txt.
@@ -4005,24 +4073,35 @@ print("LOCK_OK")
         self.assertIn("%FC_DIR%", s0["args"][3])
         self.assertEqual(s0["fcDir"], str(win_home / ".family-counter"))
 
-    def test_migration_grace_window_donemove_rollback_and_setup_safety(self):
-        # 1. Start on legacy relay, add Sam (counter=True, computers={}), switch to own_relay, verify 30d grace & /donemove.
-        service1 = self.start_bot()
+    def test_migration_grace_window_donemove_remigration_and_setup_safety(self):
+        # 1. Start on Relay A, add Sam (counter=True, computers={}), switch to Relay B via `setup --relay`, verify 30d grace & /donemove.
+        _, url_a = self.make_relay(claim_secret="secA")
+        _, url_b = self.make_relay(claim_secret="secB")
+        _, url_c = self.make_relay(claim_secret="secC")
+        self.folder.mkdir(parents=True, exist_ok=True)
+        (self.folder / "update-key.pem").write_bytes(self._shared_key)
+        own_env = self.own_env()
+        self.assertEqual(self.run_python("family_limit.py", "setup", typed=f"7:new\n{url_a}#secA\n", env=own_env).returncode, 0)
+        tok_a = self.saved("bot.json")["relay"]["token"]
+        service1 = self.serve_bot(own_env)
+        end = time.time() + 10
+        while (not (self.folder / "use.json").exists() or not self.saved().get("quotas")) and time.time() < end:
+            time.sleep(0.02)
         self.add("Sam", 5, 1)
         sam_code = self.code(1)
-        self.report(1, [0, "gemini-4-pro", 1, 1000, 0, 10, "pre1"])
-        self.check(times=1)
+        self.own_post(sam_code, {"use": [[0, "gemini-4-pro", 1, 1000, 0, 10, "pre1"]]}, url=url_a, token=tok_a)
+        self.check(times=1, env=own_env)
         self.state(lambda s: s["people"][sam_code].update(counter=True, computers={}))
         self.stop_bot(service1)
 
-        own_env = self.own_env()
-        self.assertEqual(self.run_python("family_limit.py", "setup", typed=f"{self.own_relay_url}\n", env=own_env).returncode, 0)
+        self.assertEqual(self.run_python("family_limit.py", "setup", "--relay", typed=f"{url_b}#secB\n", env=own_env).returncode, 0)
+        tok_b = self.saved("bot.json")["relay"]["token"]
         service2 = self.serve_bot(own_env)
         self.assertIn("A new version of the counter is ready", self.answers(1)[0][1])
         self.press(query_id="rel_grace")
         self.assertIn("The new counter is out", self.answers(3)[-1][1])
         self.check(times=2, env=own_env)
-        self.assertIn("move", self.saved())
+        self.assertEqual((self.saved()["move"]["from"], self.saved()["move"]["token"]), (url_a, tok_a))
         self.say(OWNER, "/usage")
         self.assertIn("/donemove", self.answers(1)[0][1])
         self.say(1, "/donemove")
@@ -4032,43 +4111,40 @@ print("LOCK_OK")
         self.assertIn("Stopped polling the old relay", self.answers(1)[0][1])
         self.assertNotIn("move", self.saved())
 
-        self.web.relayed.clear()
         self.state(lambda s: (
             s["people"][sam_code].update(counter=True, computers={}),
-            s.update(move={"from": f"http://127.0.0.1:{self.web.server_port}", "token": "", "codes": [sam_code],
-                           "final_read": [], "last": {"time": 0, "ids": []}, "released_at": time.time() - 31 * 86400}),
+            s.update(move={"from": url_a, "token": tok_a, "codes": [sam_code],
+                           "final_read": [], "last": {"time": int(time.time()) + 60, "ids": [], "topics": {}},
+                           "released_at": time.time() - 31 * 86400}),
         ))
         self.check(times=2, env=own_env)
         self.assertNotIn("move", self.saved())
 
-        # 2. Rollback from authenticated own_relay -> legacy unauthenticated relay.
+        # 2. Authenticated re-migration from Relay B -> Relay C via `setup --relay` (always preserving non-empty Bearer tokens).
         self.say(1, "/counter")
         self.answers(2)
-        self.computer("sam_rb", since=True, FAMILY_COUNTER_BATCH_MS="30")
+        self.computer("sam_b", since=True, FAMILY_COUNTER_BATCH_MS="30")
         end = time.time() + 5
-        while not self.own_poll(sam_code) and time.time() < end:
+        while not self.own_poll(sam_code, url=url_b, token=tok_b) and time.time() < end:
             time.sleep(0.05)
         self.check(times=1, env=own_env)
         self.stop_bot(service2)
 
-        bot_data = self.saved("bot.json")
-        bot_data.pop("relay", None)
-        (self.folder / "bot.json").write_text(json.dumps(bot_data), encoding="utf-8")
-        self.assertEqual(self.run_python("family_limit.py", "setup", typed="\n", env=self.env()).returncode, 0)
-        service3 = self.serve_bot(self.env())
+        self.assertEqual(self.run_python("family_limit.py", "setup", "--relay", typed=f"{url_c}#secC\n", env=own_env).returncode, 0)
+        tok_c = self.saved("bot.json")["relay"]["token"]
+        service3 = self.serve_bot(own_env)
         self.assertIn("A new version of the counter is ready", self.answers(1)[0][1])
-        self.press(query_id="rel_rb")
+        self.assertEqual((self.saved()["move"]["from"], self.saved()["move"]["token"]), (url_b, tok_b))
+        self.press(query_id="rel_c")
         self.assertIn("The new counter is out", self.answers(1)[0][1])
-        legacy_url = f"http://127.0.0.1:{self.web.server_port}"
-        self.assertIn(f'const RELAY = {json.dumps({"base": legacy_url, "token": ""})};', self.saved("release.json")["program"])
-        self.check(times=1, env=self.env())
-        before_legacy = len(self.reports())
+        self.assertIn(f'const RELAY = {json.dumps({"base": url_c, "token": tok_c})};', self.saved("release.json")["program"])
+        self.check(times=1, env=own_env)
         self.node(self.installed, "check")
         end = time.time() + 8
-        while len(self.reports()) == before_legacy and time.time() < end:
+        while not self.own_poll(sam_code, url=url_c, token=tok_c) and time.time() < end:
             time.sleep(0.05)
-        self.assertGreater(len(self.reports()), before_legacy)
-        self.check(times=2, env=self.env())
+        self.assertGreater(len(self.own_poll(sam_code, url=url_c, token=tok_c)), 0)
+        self.check(times=2, env=own_env)
         self.assertNotIn("move", self.saved())
         self.stop_bot(service3)
 
@@ -4086,6 +4162,7 @@ fl.BOT.unlink(missing_ok=True)
 orig_show = fl.show_commands
 fl.show_commands = lambda bot: (_ for _ in ()).throw(RuntimeError("telegram fail before claim"))
 os.environ.pop("FAMILY_LIMIT_RELAY", None)
+os.environ.pop("FAMILY_LIMIT_RELAY_TOKEN", None)
 answers = iter(["7:new", "{unclaimed_url}#sec-order"])
 fl.ask = lambda q, b: next(answers)
 try:
@@ -4371,7 +4448,7 @@ bot = {{"people": {{"p1": {{"name": "Pat", "pros": 2, "chat": 101, "invite": ""}
        "owner": {OWNER}, "updates": "updtopic", "relay": {{"url": "https://new.example", "token": "tok12345678"}}}}
 prog = 'const RELAY = {{"base": "https://new.example", "token": "tok12345678"}};'
 fl.save(fl.RELEASE, {{"version": 500, "program": prog, "signature": "c2ln"}})
-use = {{"move": {{"from": "https://old.example", "token": "", "codes": ["p1"], "final_read": [],
+use = {{"move": {{"from": "https://old.example", "token": "oldtok123456", "codes": ["p1"], "final_read": [],
                  "last": {{"time": 0, "ids": [], "topics": {{}}}}}}, "people": {{}}}}
 pending = fl.move_pending(use, bot, 1000.0)
 assert pending == ["p1"], f"unreported joined member must stay protected, owner without counter excluded: {{pending}}"
@@ -4543,18 +4620,21 @@ fl.ingest_messages(bad_and_good, {{"time": 0, "ids": [], "topics": {{}}}}, fresh
 assert any(r[4] == "audrow01" for r in u["people"]["{sam_code}"]["requests"])
 
 # own_counter() for non-owner right after setup switches relay (before first check() creates use["move"]) keeps old URL.
-old_rel_url = fl.active_relay(fresh_after)[0]
-u["relay"] = [old_rel_url, ""]
+old_rel_url, old_rel_tok = fl.active_relay(fresh_after)
+u["relay"] = [old_rel_url, old_rel_tok]
 u.pop("move", None)
 fl.save(fl.USE, u)
 with_new_relay = {{**fresh_after, "relay": {{"url": "https://unreleased-new-relay.example", "token": "newtok123456"}}}}
 orig_env = fl.os.environ.pop("FAMILY_LIMIT_RELAY", None)
+orig_tok = fl.os.environ.pop("FAMILY_LIMIT_RELAY_TOKEN", None)
 try:
     rendered = fl.own_counter(with_new_relay, "{sam_code}")
     assert f'"url": "{{old_rel_url}}/{sam_code}"' in rendered, rendered[:400]
 finally:
     if orig_env is not None:
         fl.os.environ["FAMILY_LIMIT_RELAY"] = orig_env
+    if orig_tok is not None:
+        fl.os.environ["FAMILY_LIMIT_RELAY_TOKEN"] = orig_tok
 
 # Multi-member Chinese names ("小明", "小红") must not strip individual chars from unrelated Chinese text ("我明天发红包"),
 # and weekday phrases ("星期三", "周四") must not smuggle numbers 3 or 4 into follow_agent()!
@@ -4607,36 +4687,32 @@ print("BOT_AUDIT_OK")
         self.assertNotIn("Olga:", summaries2[0])
         self.assertNotRegex(summaries2[0], "Unknown|late reports")
 
-        # 3. apply_fetched() uses 24h retention on own relay and 12h retention on public ntfy.sh for use["deaf"].
+        # 3. apply_fetched() unconditionally uses 24h (DAY) retention for use["deaf"].
         retention_script = """
 import os
 import family_limit as fl
 
 os.environ.pop("FAMILY_LIMIT_RELAY", None)
+os.environ.pop("FAMILY_LIMIT_RELAY_TOKEN", None)
 now = 1_770_000_000.0
 fetched = {"main": ([], []), "old": (None, [])}
-own_bot = {"relay": {"url": "https://own.example", "token": "tok"}, "people": {}, "since": 0}
-ntfy_bot = {"people": {}, "since": 0}
+bot = {"relay": {"url": "https://own.example", "token": "tok"}, "people": {}, "since": 0}
 
-use_own_14h = {"heard": now - 14 * 3600}
-fl.apply_fetched(own_bot, use_own_14h, fetched, now)
-assert "deaf" not in use_own_14h, use_own_14h
+use_14h = {"heard": now - 14 * 3600}
+fl.apply_fetched(bot, use_14h, fetched, now)
+assert "deaf" not in use_14h, use_14h
 
-use_own_25h = {"heard": now - 25 * 3600}
-fl.apply_fetched(own_bot, use_own_25h, fetched, now)
-assert use_own_25h["deaf"] == now - fl.DAY, use_own_25h
-
-use_ntfy_14h = {"heard": now - 14 * 3600}
-fl.apply_fetched(ntfy_bot, use_ntfy_14h, fetched, now)
-assert use_ntfy_14h["deaf"] == now - fl.DAY / 2, use_ntfy_14h
+use_25h = {"heard": now - 25 * 3600}
+fl.apply_fetched(bot, use_25h, fetched, now)
+assert use_25h["deaf"] == now - fl.DAY, use_25h
 print("RETENTION_OK")
 """
         res = self.run_python("-c", retention_script)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn("RETENTION_OK", res.stdout)
 
-    def test_own_relay_counter_fast_schedule_drain_and_413_fallback(self):
-        # Bootstrap self-hosted own_relay and issue Sam's own-relay counter.
+    def test_counter_fast_schedule_drain_and_gen_metadata_defaults(self):
+        # Bootstrap self-hosted own_relay and issue Sam's counter.
         own_env = self.own_env()
         self.assertEqual(self.run_python("family_limit.py", "setup",
                                          typed=f"7:new\n{self.own_relay_url}\n", env=own_env).returncode, 0)
@@ -4649,7 +4725,7 @@ print("RETENTION_OK")
         self.assertIn(f'"base": "{self.own_relay_url}"', self.web.files[1])
         node_bin = shutil.which("node")
 
-        # 1. Own-relay counter registers a 2-minute OS schedule (StartInterval=120 on macOS, PT2M / %2 on Windows).
+        # 1. Counter registers a unified 2-minute OS schedule (StartInterval=120 on macOS, PT2M / %2 on Windows).
         mac_home = self.home / "mac_own_2m"
         mac_bin = mac_home / "bin"
         mac_bin.mkdir(parents=True)
@@ -4690,7 +4766,7 @@ print("RETENTION_OK")
         self.assertIn("<Interval>PT2M</Interval>", xml)
         self.assertIn(f"<StartBoundary>2026-01-01T00:{int(cid, 16) % 2:02d}:00</StartBoundary>", xml)
 
-        # 2. Single-POST 200-row / 28KB batching: 150 rows (> 4096 bytes) ship in 1 POST on own relay.
+        # 2. Single-POST 200-row / 28KB batching: 150 rows (> 4096 bytes) ship in 1 POST.
         home = self.computer("sam_own_fast", since=True, FAMILY_COUNTER_BATCH_MS="15000", FAMILY_COUNTER_FLUSH_MS="50")
         fc = home / ".family-counter"
         now_min = time.time() / 60.0
@@ -4730,69 +4806,7 @@ print("RETENTION_OK")
         self.assertEqual(set(got_ids), {f"d{i:04d}" for i in range(420)})
         self.assertEqual((fc / "sending.txt").read_text(encoding="utf-8"), "")
 
-        # 4. HTTP 413 fallback against a pre-upgrade 4KB relay drops back to 40 rows / 3600B with zero lost rows.
-        class Legacy4KHandler(relay_main.RelayHandler):
-            def _read_body(self):
-                size = self.headers.get("Content-Length")
-                if size and size.isascii() and size.isdecimal() and int(size) > 4096:
-                    expected = int(size)
-                    if expected <= 65536:
-                        self.rfile.read(expected)
-                    self.server.rejected_413.append(expected)
-                    return self._json(413, {"error": "payload_too_large"})
-                return super()._read_body()
-
-        class Legacy4KServer(relay_main.RelayHTTPServer):
-            def __init__(self, address, store):
-                ThreadingHTTPServer.__init__(self, address, Legacy4KHandler)
-                self.store = store
-                self.claim_secret = ""
-                self.require_claim_secret = False
-                self.socket_timeout = relay_main.SOCKET_TIMEOUT
-                self.rejected_413 = []
-
-        legacy_token = "legacy-4k-token-123456"
-        legacy_store = relay_main.MemoryStore()
-        legacy_store.claim(relay_main.sha256_hex(legacy_token))
-        legacy_server = Legacy4KServer(("127.0.0.1", 0), legacy_store)
-        legacy_url = serve(self, legacy_server)
-
-        legacy_home = self.home / "sam_legacy_4k"
-        legacy_fc = legacy_home / ".family-counter"
-        legacy_fc.mkdir(parents=True)
-        legacy_script = re.sub(
-            r"const RELAY = .*?;",
-            lambda _: f'const RELAY = {json.dumps({"base": legacy_url, "token": legacy_token})};',
-            self.web.files[1],
-            count=1,
-        )
-        legacy_js = legacy_fc / "family-counter.js"
-        legacy_js.write_text(legacy_script, encoding="utf-8")
-        legacy_rows = [
-            json.dumps([round(now_min - i * 0.01, 2), "gemini-4-pro-legacy-4k-fallback-model-name",
-                        1, 123456 + i, 7890, 4321, f"f{i:04d}"])
-            for i in range(95)
-        ]
-        (legacy_fc / "sending.txt").write_text("\n".join(legacy_rows) + "\n", encoding="utf-8")
-        legacy_env = {**self.host_env(legacy_home), "PATH": self.sys_path(home / "bin"),
-                      "FAMILY_COUNTER_BATCH_MS": "15000", "FAMILY_COUNTER_FLUSH_MS": "50"}
-        t0 = time.monotonic()
-        res_413 = subprocess.run([f"{home}/bin/node", str(legacy_js), "flush"], env=legacy_env,
-                                 capture_output=True, text=True, timeout=15)
-        elapsed_413 = time.monotonic() - t0
-        self.assertEqual(res_413.returncode, 0, res_413.stderr)
-        self.assertLess(elapsed_413, 3.5, f"413 fallback drain took too long ({elapsed_413:.2f}s)")
-        self.assertGreaterEqual(len(legacy_server.rejected_413), 1)
-        legacy_msgs = self.own_poll(sam_code, url=legacy_url, token=legacy_token)
-        self.assertGreaterEqual(len(legacy_msgs), 3)
-        self.assertTrue(all(len(m["message"].encode("utf-8")) <= 4096 for m in legacy_msgs))
-        self.assertTrue(all(len(json.loads(m["message"])["use"]) <= 40 for m in legacy_msgs))
-        fallback_ids = [row[6] for m in legacy_msgs for row in json.loads(m["message"])["use"]]
-        self.assertEqual(len(fallback_ids), 95)
-        self.assertEqual(set(fallback_ids), {f"f{i:04d}" for i in range(95)})
-        self.assertEqual((legacy_fc / "sending.txt").read_text(encoding="utf-8"), "")
-
-        # 5. decodeGenMetadata() field-9 + field-10 fallback (with field-3 precedence) & OWN_ACTIVE_GRACE_MS=20000.
+        # 4. decodeGenMetadata() field-9 + field-10 fallback (with field-3 precedence) & ACTIVE_GRACE_MS=20000.
         now_sec = int(time.time())
         (fc / "since").write_text(str((now_sec - 120) * 1000), encoding="utf-8")
         product = home / ".gemini/antigravity"
@@ -4813,7 +4827,7 @@ print("RETENTION_OK")
             ["gemini-4-pro", 1, 9000, 0, 2000],
         ])
 
-        # Active chat with unset FAMILY_COUNTER_ACTIVE_GRACE_MS uses OWN_ACTIVE_GRACE_MS (20s, not legacy 60s):
+        # Active chat with unset FAMILY_COUNTER_ACTIVE_GRACE_MS uses ACTIVE_GRACE_MS (20s):
         # 35s-old step is harvested while 3s-old step is deferred.
         now_sec = int(time.time())
         self.write_gen_db(product, "active-grace", [
@@ -4828,6 +4842,389 @@ print("RETENTION_OK")
         self.assertEqual(res_grace.returncode, 0, res_grace.stderr)
         grace_rows = [row[1:6] for m in self.own_poll(sam_code)[before:] for row in json.loads(m["message"])["use"]]
         self.assertEqual(grace_rows, [["gemini-4-pro", 1, 4000, 0, 500]])
+
+    def test_relay_required_fail_fast_and_env_override_rules(self):
+        own_env = self.own_env()
+        # 1. Blank relay, EOF/Cancel, and "#secret"-only inputs fail fast BEFORE modifying bot.json or calling Telegram setMyCommands.
+        for typed, expected_err in (
+            ("7:new\n\n", "./relay/deploy.sh"),
+            ("7:new\n", "./relay/deploy.sh"),
+            ("7:new\n#onlysecret\n", "Relay URL must start with https://"),
+        ):
+            self.web.other.clear()
+            res = self.run_python("family_limit.py", "setup", typed=typed, env=own_env)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn(expected_err, res.stderr)
+            self.assertFalse((self.folder / "bot.json").exists())
+            self.assertEqual(self.web.other, [], "setup must fail before setMyCommands")
+
+        # 2. setup with FAMILY_LIMIT_RELAY set in env but missing FAMILY_LIMIT_RELAY_TOKEN also fails fast before writes.
+        env_no_tok = {k: v for k, v in self.env().items() if k != "FAMILY_LIMIT_RELAY_TOKEN"}
+        res_notok = self.run_python("family_limit.py", "setup", typed="7:new\n", env=env_no_tok)
+        self.assertNotEqual(res_notok.returncode, 0)
+        self.assertIn("not configured", res_notok.stderr)
+        self.assertFalse((self.folder / "bot.json").exists())
+
+        # 3. serve() fails fast on startup when bot.json lacks relay URL/token or has non-string JSON types (no traceback).
+        self.folder.mkdir(parents=True, exist_ok=True)
+        (self.folder / "update-key.pem").write_bytes(self._shared_key)
+        (self.folder / "family-counter.js").write_text((PROJECT / "counter/family-counter.js").read_text(encoding="utf-8"),
+                                                      encoding="utf-8")
+        for bad_bot in (
+            {"id": 7, "username": "Family_bot", "token": "7:new", "owner": OWNER, "people": {}, "groups": {}, "reads": [], "since": 0},
+            {"id": 7, "username": "Family_bot", "token": "7:new", "owner": OWNER, "people": {}, "groups": {}, "reads": [], "since": 0,
+             "relay": {"url": "https://a.example", "token": ""}},
+            {"id": 7, "username": "Family_bot", "token": "7:new", "owner": OWNER, "people": {}, "groups": {}, "reads": [], "since": 0,
+             "relay": {"url": 123, "token": "tokA"}},
+            {"id": 7, "username": "Family_bot", "token": "7:new", "owner": OWNER, "people": {}, "groups": {}, "reads": [], "since": 0,
+             "relay": {"url": "https://a.example", "token": 456}},
+        ):
+            (self.folder / "bot.json").write_text(json.dumps(bad_bot), encoding="utf-8")
+            res_srv = self.run_python("family_limit.py", "serve", env=own_env)
+            self.assertNotEqual(res_srv.returncode, 0)
+            self.assertIn("Cannot start:", res_srv.stderr)
+            self.assertNotIn("Traceback", res_srv.stderr)
+
+        # Non-string bot["relay"] also fails cleanly in plain `setup` (no traceback) and lets diagnose_bot.py print == bot.log.
+        (self.folder / "use.json").write_text(json.dumps({"quotas": {}, "people": {}, "heard": 0, "misses": 0}), encoding="utf-8")
+        (self.folder / "bot.log").write_text("2026-01-01 00:00:00 quota reset [Gemini]\n", encoding="utf-8")
+        for bad_relay in ({"url": 123, "token": "tokA"}, {"url": "https://a.example", "token": 456}):
+            (self.folder / "bot.json").write_text(json.dumps({
+                "id": 7, "username": "Family_bot", "token": "7:new", "owner": OWNER,
+                "people": {"p1": {"name": "Sam", "chat": 2, "pros": 10}}, "groups": {}, "reads": [], "since": 0,
+                "relay": bad_relay,
+            }), encoding="utf-8")
+            res_bad_setup = self.run_python("family_limit.py", "setup", typed="", env=own_env)
+            self.assertNotEqual(res_bad_setup.returncode, 0)
+            self.assertIn("Not set up:", res_bad_setup.stderr)
+            self.assertNotIn("Traceback", res_bad_setup.stderr)
+            res_diag = self.run_python("tools/diagnose_bot.py", env=own_env)
+            self.assertEqual(res_diag.returncode, 0, res_diag.stderr)
+            self.assertNotIn("Traceback", res_diag.stderr)
+            self.assertIn("relay could not be read: RuntimeError", res_diag.stdout)
+            self.assertIn("== bot.log", res_diag.stdout)
+            self.assertIn("quota reset [Gemini]", res_diag.stdout)
+
+        # 4. active_relay(), relay_headers(), claim_relay(), sync_relay_move(), own_counter(), and RELAY_BOX invariants.
+        matrix_script = """
+import os
+import family_limit as fl
+
+assert not hasattr(fl, "DEFAULT_RELAY")
+assert '{"Cancel", "Save"}' in fl.RELAY_BOX
+assert "ntfy" not in fl.RELAY_BOX.lower()
+
+def clear_env():
+    os.environ.pop("FAMILY_LIMIT_RELAY", None)
+    os.environ.pop("FAMILY_LIMIT_RELAY_TOKEN", None)
+
+def must_fail(fn, exc=RuntimeError):
+    try:
+        fn()
+    except exc:
+        return
+    raise AssertionError(f"expected {exc.__name__}")
+
+clear_env()
+for bad in ({}, {"relay": {"url": "https://a.example", "token": ""}},
+            {"relay": {"url": "https://a.example"}}, {"relay": {"url": "", "token": "tokA"}},
+            {"relay": {"url": 123, "token": "tokA"}}, {"relay": {"url": "https://a.example", "token": 456}}):
+    must_fail(lambda b=bad: fl.active_relay(b), RuntimeError)
+
+# Stray FAMILY_LIMIT_RELAY_TOKEN is ignored when FAMILY_LIMIT_RELAY is unset.
+os.environ["FAMILY_LIMIT_RELAY_TOKEN"] = "stray-token"
+must_fail(lambda: fl.active_relay({"relay": {"url": "https://a.example", "token": ""}}))
+assert fl.active_relay({"relay": {"url": "https://a.example/", "token": "tokA"}}) == ("https://a.example", "tokA")
+
+# FAMILY_LIMIT_RELAY="/" or "///" must fail fast with ValueError (never silently fall back to bot["relay"]).
+clear_env()
+bot_a = {"relay": {"url": "https://a.example", "token": "tokA"}}
+for slash_only in ("/", "///", "  ///  "):
+    os.environ["FAMILY_LIMIT_RELAY"] = slash_only
+    must_fail(lambda: fl.active_relay(bot_a), ValueError)
+
+# FAMILY_LIMIT_RELAY set to a DIFFERENT URL without token must fail; matching URL (normalized) reuses saved token.
+clear_env()
+os.environ["FAMILY_LIMIT_RELAY"] = "https://other.example"
+must_fail(lambda: fl.active_relay(bot_a))
+os.environ["FAMILY_LIMIT_RELAY_TOKEN"] = "   "
+must_fail(lambda: fl.active_relay(bot_a))
+os.environ["FAMILY_LIMIT_RELAY_TOKEN"] = "tokOther"
+assert fl.active_relay(bot_a) == ("https://other.example", "tokOther")
+
+clear_env()
+os.environ["FAMILY_LIMIT_RELAY"] = "https://a.example/"
+assert fl.active_relay(bot_a) == ("https://a.example", "tokA")
+os.environ["FAMILY_LIMIT_RELAY"] = "https://a.example"
+assert fl.active_relay({"relay": {"url": "https://a.example/", "token": "tokA"}}) == ("https://a.example", "tokA")
+
+# relay_headers() and claim_relay() fail fast (including whitespace-only and non-string tokens).
+for bad_tok in ("", "   ", "\\t\\n", None, 123):
+    must_fail(lambda t=bad_tok: fl.relay_headers(t), RuntimeError)
+assert fl.relay_headers("tokA") == {"Authorization": "Bearer tokA"}
+assert fl.relay_headers("  tokA  ") == {"Authorization": "Bearer tokA"}
+for bad_claim in ("", "   ", "#onlysecret", "/", "///#sec", None, 123):
+    must_fail(lambda u=bad_claim: fl.claim_relay(u), ValueError)
+
+# sync_relay_move(), relay_targets(), and poll_job() reject/strip whitespace-token and unauthenticated stale move dicts.
+clear_env()
+bot_b = {"owner": 1, "updates": "upd1", "since": 0,
+         "people": {"p1": {"name": "Sam", "chat": 2, "pros": 10}},
+         "relay": {"url": "https://b.example", "token": "tokB"}}
+for bad_move in (
+    {"from": "https://old.example", "token": "", "codes": ["p1"], "final_read": [], "last": {"time": 0, "ids": [], "topics": {}}},
+    {"from": "https://ntfy.sh", "token": "   ", "codes": ["p1"], "final_read": [], "last": {"time": 1, "ids": [], "topics": {}}},
+    {"from": 123, "token": "tokA", "codes": ["p1"], "final_read": [], "last": {"time": 1, "ids": [], "topics": {}}},
+):
+    use_stale = {"relay": ["https://b.example", "tokB"], "last": {"time": 100, "ids": [], "topics": {}},
+                 "people": {"p1": {"computers": {}}}, "move": dict(bad_move)}
+    assert fl.relay_targets(bot_b, use_stale) == [("https://b.example", "tokB")]
+    assert fl.move_line(use_stale, bot_b["people"]) == ""
+    job = fl.poll_job(bot_b, use_stale, 1_770_000_000.0)
+    assert job["old"] is None, job
+    assert "move" not in use_stale, use_stale
+    assert use_stale["relay"] == ["https://b.example", "tokB"]
+
+# own_counter() with a pre-release program never leaks unauthenticated/ntfy.sh URLs and never produces double-slash URLs.
+raw_counter = fl.COUNTER.read_text(encoding="utf-8")
+fl.save(fl.RELEASE, {"version": 50, "program": raw_counter, "signature": "s"})
+for bad_use in (
+    {"relay": ["https://ntfy.sh", ""], "people": {}},
+    {"relay": ["https://ntfy.sh", "   "], "people": {}},
+    {"move": {"from": "https://ntfy.sh", "token": "", "codes": ["p1"], "final_read": []}, "people": {}},
+    {"move": {"from": "https://ntfy.sh", "token": "   ", "codes": ["p1"], "final_read": []}, "people": {}},
+    {"relay": [123, "tokA"], "people": {}},
+):
+    fl.save(fl.USE, bad_use)
+    rendered = fl.own_counter(bot_b, "p1")
+    assert "ntfy.sh" not in rendered, bad_use
+    assert '"url": "https://b.example/p1"' in rendered, bad_use
+for slash_use in (
+    {"relay": ["https://a.example/", "tokA"], "people": {}},
+    {"move": {"from": "https://a.example///", "token": " tokA ", "codes": ["p1"], "final_read": []}, "people": {}},
+):
+    fl.save(fl.USE, slash_use)
+    rendered = fl.own_counter(bot_b, "p1")
+    assert '"url": "https://a.example/p1"' in rendered, slash_use
+    assert '"updates": "https://a.example/upd1"' in rendered, slash_use
+    assert "https://a.example//" not in rendered, slash_use
+print("MATRIX_OK")
+"""
+        res_m = self.run_python("-c", matrix_script, env=own_env)
+        self.assertEqual(res_m.returncode, 0, res_m.stderr)
+        self.assertIn("MATRIX_OK", res_m.stdout)
+
+        # 5. Counter fails fast when RELAY is unconfigured or has whitespace-only base/token (0 HTTP hits, no ~/.family-counter).
+        node_bin = shutil.which("node")
+        raw_js = PROJECT / "counter/family-counter.js"
+        raw_src = raw_js.read_text(encoding="utf-8")
+        res_raw = subprocess.run([node_bin, str(raw_js)], env=self.host_env(self.home), capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(res_raw.returncode, 0)
+        self.assertIn("Use the file that the family bot sent you.", res_raw.stderr)
+
+        base = f"http://127.0.0.1:{self.web.server_port}"
+        cfg = json.dumps({"url": f"{base}/probe", "updates": f"{base}/upd", "version": 1, "key": ""})
+        for idx, relay_val in enumerate((
+            None,
+            {"base": base, "token": "   "},
+            {"base": base, "token": "\t  "},
+            {"base": base, "token": "\r\n"},
+            {"base": "   ", "token": self.web.relay_token},
+            {"base": "  ///  ", "token": self.web.relay_token},
+        )):
+            case_home = self.home / f"bad_relay_case_{idx}"
+            case_home.mkdir(parents=True, exist_ok=True)
+            case_js = case_home / "counter.js"
+            src_case = raw_src.replace("const CONFIG = {};", f"const CONFIG = {cfg};", 1)
+            if relay_val is not None:
+                src_case = src_case.replace("const RELAY = null;", f"const RELAY = {json.dumps(relay_val)};", 1)
+            case_js.write_text(src_case, encoding="utf-8")
+            before_gets, before_posts = self.web.relay_gets, len(self.web.relayed)
+            res_nr_setup = subprocess.run([node_bin, str(case_js)], env=self.host_env(case_home),
+                                          capture_output=True, text=True, timeout=10)
+            self.assertEqual(res_nr_setup.returncode, 1, f"case {idx}: {res_nr_setup.stderr}")
+            self.assertIn("Use the file that the family bot sent you.", res_nr_setup.stderr)
+            self.assertFalse((case_home / ".family-counter").exists(), f"case {idx} must not create ~/.family-counter")
+            res_nr_test = subprocess.run([node_bin, str(case_js), "test"], env=self.host_env(case_home),
+                                         capture_output=True, text=True, timeout=10)
+            self.assertEqual(res_nr_test.returncode, 1, f"case {idx}: {res_nr_test.stderr}")
+            self.assertIn("relay not configured", res_nr_test.stderr)
+            self.assertEqual((self.web.relay_gets, len(self.web.relayed)), (before_gets, before_posts),
+                             f"case {idx} unconfigured/whitespace counter must never hit relay")
+
+        # Trailing spaces after trailing slashes in RELAY.base and surrounding spaces in RELAY.token trim cleanly.
+        trim_home = self.home / "trim_relay_case"
+        trim_home.mkdir(parents=True, exist_ok=True)
+        trim_js = trim_home / "counter.js"
+        trim_js.write_text(
+            raw_src.replace("const CONFIG = {};", f"const CONFIG = {cfg};", 1)
+                   .replace("const RELAY = null;", f'const RELAY = {json.dumps({"base": f"{base}/   ", "token": f"  {self.web.relay_token}  "})};', 1),
+            encoding="utf-8",
+        )
+        res_trim = subprocess.run([node_bin, str(trim_js), "test"], env=self.host_env(trim_home),
+                                  capture_output=True, text=True, timeout=10)
+        self.assertEqual(res_trim.returncode, 0, res_trim.stderr)
+        self.assertEqual(res_trim.stdout.strip(), "works")
+
+        # 6. Mock relay enforces Bearer authentication (401 on missing or wrong Authorization header).
+        base = f"http://127.0.0.1:{self.web.server_port}"
+        for hdrs in ({}, {"Authorization": "Bearer wrong-token"}):
+            with self.assertRaises(urllib.error.HTTPError) as g_err:
+                urllib.request.urlopen(urllib.request.Request(f"{base}/probe/json?poll=1&since=24h", headers=hdrs), timeout=5)
+            self.assertEqual(g_err.exception.code, 401)
+            g_err.exception.close()
+            with self.assertRaises(urllib.error.HTTPError) as p_err:
+                urllib.request.urlopen(urllib.request.Request(f"{base}/probe", data=b"{}", method="POST", headers=hdrs), timeout=5)
+            self.assertEqual(p_err.exception.code, 401)
+            p_err.exception.close()
+
+    def test_setup_relay_flag_rebind_and_non_disturbing_upgrade(self):
+        _, url_a = self.make_relay(claim_secret="secA")
+        _, url_b = self.make_relay(claim_secret="secB")
+        _, url_c = self.make_relay(claim_secret="secC")
+        _, url_d = self.make_relay(claim_secret="secD")
+        self.folder.mkdir(parents=True, exist_ok=True)
+        (self.folder / "update-key.pem").write_bytes(self._shared_key)
+        own_env = self.own_env()
+
+        # 1. Initial setup claims Relay A; start bot, run initial check, add Sam, stop bot.
+        res_init = self.run_python("family_limit.py", "setup", typed=f"7:new\n{url_a}#secA\n", env=own_env)
+        self.assertEqual(res_init.returncode, 0, res_init.stderr)
+        relay_a_cfg = self.saved("bot.json")["relay"]
+        self.assertEqual(relay_a_cfg["url"], url_a)
+        service1 = self.serve_bot(own_env)
+        end = time.time() + 10
+        while (not (self.folder / "use.json").exists() or not self.saved().get("quotas")) and time.time() < end:
+            time.sleep(0.02)
+        self.add("Sam", 2, 1)
+        sam_code = self.code(1)
+        self.check(times=1, env=own_env)
+        self.stop_bot(service1)
+
+        # 2. Normal `setup` (no --relay) does NOT prompt and preserves Relay A and members.
+        res_upg = self.run_python("family_limit.py", "setup", typed="", env=own_env)
+        self.assertEqual(res_upg.returncode, 0, res_upg.stderr)
+        self.assertEqual(self.saved("bot.json")["relay"], relay_a_cfg)
+        self.assertIn(sam_code, self.saved("bot.json")["people"])
+
+        # Normal `setup <plan>` updates plan without prompting or disturbing Relay A.
+        plan1 = self.home / "plans/plan1.md"
+        res_plan = self.run_python("family_limit.py", "setup", str(plan1), typed="", env=own_env)
+        self.assertEqual(res_plan.returncode, 0, res_plan.stderr)
+        self.assertEqual(self.saved("bot.json")["plan"], str(plan1))
+        self.assertEqual(self.saved("bot.json")["relay"], relay_a_cfg)
+
+        # 3. CLI arg validation and FAMILY_LIMIT_RELAY conflict guard.
+        for bad_args, expected in (
+            (["--bogus"], "Unknown option"),
+            (["a.md", "b.md"], "Too many arguments"),
+            ([f"{url_b}#secB"], "Pass --relay without a URL"),
+        ):
+            r = self.run_python("family_limit.py", "setup", *bad_args, typed="", env=own_env)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn(expected, r.stderr)
+        r_env = self.run_python("family_limit.py", "setup", "--relay", typed=f"{url_b}#secB\n", env=self.env())
+        self.assertNotEqual(r_env.returncode, 0)
+        self.assertIn("Unset FAMILY_LIMIT_RELAY", r_env.stderr)
+        self.assertEqual(self.saved("bot.json")["relay"], relay_a_cfg)
+        for slash_env in ("/", "///"):
+            r_slash = self.run_python("family_limit.py", "setup", typed="",
+                                      env={**own_env, "FAMILY_LIMIT_RELAY": slash_env})
+            self.assertNotEqual(r_slash.returncode, 0, f"plain setup must reject FAMILY_LIMIT_RELAY={slash_env!r}")
+            self.assertIn("Relay URL must start with https://", r_slash.stderr)
+            self.assertEqual(self.saved("bot.json")["relay"], relay_a_cfg)
+
+        # 4. Canceling or passing an invalid URL to `setup --relay` fails fast and preserves Relay A intact.
+        for bad_typed in ("", "\n", "not-a-url\n", "#onlysecret\n"):
+            r_bad = self.run_python("family_limit.py", "setup", "--relay", typed=bad_typed, env=own_env)
+            self.assertNotEqual(r_bad.returncode, 0)
+            self.assertEqual(self.saved("bot.json")["relay"], relay_a_cfg)
+
+        # 5. Valid `setup --relay` claims Relay B, preserves people/plan, and triggers A -> B move with 24h cursor lookback.
+        res_rebind = self.run_python("family_limit.py", "setup", "--relay", typed=f"{url_b}#secB\n", env=own_env)
+        self.assertEqual(res_rebind.returncode, 0, res_rebind.stderr)
+        bot_b = self.saved("bot.json")
+        self.assertEqual(bot_b["relay"]["url"], url_b)
+        self.assertNotEqual(bot_b["relay"]["token"], relay_a_cfg["token"])
+        self.assertEqual(bot_b["plan"], str(plan1))
+        self.assertIn(sam_code, bot_b["people"])
+        before_check = int(time.time())
+        self.check(times=1, env=own_env)
+        use_b = self.saved()
+        self.assertEqual((use_b["move"]["from"], use_b["move"]["token"]), (url_a, relay_a_cfg["token"]))
+        self.assertLessEqual(abs((before_check - 86400) - use_b["last"]["time"]), 15, "24h lookback on new relay")
+
+        # 6. Both arg orders (`setup --relay <plan>` and `setup <plan> --relay`) update relay and plan together.
+        plan2, plan3 = self.home / "plans/plan2.md", self.home / "plans/plan3.md"
+        res_c = self.run_python("family_limit.py", "setup", "--relay", str(plan2), typed=f"{url_c}#secC\n", env=own_env)
+        self.assertEqual(res_c.returncode, 0, res_c.stderr)
+        self.assertEqual((self.saved("bot.json")["relay"]["url"], self.saved("bot.json")["plan"]), (url_c, str(plan2)))
+
+        res_d = self.run_python("family_limit.py", "setup", str(plan3), "--relay", typed=f"{url_d}#secD\n", env=own_env)
+        self.assertEqual(res_d.returncode, 0, res_d.stderr)
+        self.assertEqual((self.saved("bot.json")["relay"]["url"], self.saved("bot.json")["plan"]), (url_d, str(plan3)))
+
+    def test_unified_24h_timing_and_24kb_offer_chunking(self):
+        self.install_counter()
+        self.sam_env["FAMILY_COUNTER_BATCH_MS"] = "30"
+
+        # 1. Verify counter receive() defaults to since='24h' (never '12h') and legacy code paths are gone.
+        self.web.relay_sinces.clear()
+        self.assertEqual(self.node(self.installed, "test").strip(), "works")
+        self.assertIn("24h", self.web.relay_sinces)
+        self.assertNotIn("12h", self.web.relay_sinces)
+        counter_src = (PROJECT / "counter/family-counter.js").read_text(encoding="utf-8")
+        for forbidden in ("OWN_RELAY", "ntfy.sh", "err.status === 413", "since = '12h'"):
+            self.assertNotIn(forbidden, counter_src)
+
+        # 2. Verify AGAIN == 12h (DAY / 2), relay_line() always embeds base+token, and offer_job() chunks at 24000 bytes.
+        chunk_script = """
+import base64, gzip, json, math, secrets, time
+import family_limit as fl
+
+assert fl.AGAIN == fl.DAY / 2 == 43200, fl.AGAIN
+bot = fl.load(fl.BOT)
+url, tok = fl.active_relay(bot)
+assert fl.relay_line(bot) == f'const RELAY = {json.dumps({"base": url, "token": tok})};'
+
+# Standard counter release chunks at 24000B -> 1 or 2 pieces, every wire body <= 32768B.
+std_prog = fl.counter_program(bot)
+fl.save(fl.RELEASE, {"version": 1000, "program": std_prog, "signature": "A" * 512})
+use = {"people": {"u1": {"computers": {"c1": {"version": 900, "at": time.time()}}}}, "offered": [0, 0]}
+job_std = fl.offer_job(use, bot)
+assert job_std is not None
+ver, topic, pieces, targets, _, _ = job_std
+assert 1 <= len(pieces) <= 2, len(pieces)
+assert all(len(p) <= 24000 for p in pieces)
+for i, p in enumerate(pieces):
+    wire = json.dumps({"version": ver, "part": i, "of": len(pieces), "data": p}).encode("utf-8")
+    assert len(wire) <= 32768, len(wire)
+
+# Synthetic incompressible > 50 KB payload splits into exact ceil(len(packed) / 24000) >= 3 chunks and reassembles cleanly.
+big_prog = std_prog + "\\n// " + base64.b64encode(secrets.token_bytes(38000)).decode()
+big_rel = {"version": 2000, "program": big_prog, "signature": "B" * 512}
+fl.save(fl.RELEASE, big_rel)
+expected_packed = base64.b64encode(gzip.compress(json.dumps({"program": big_prog, "signature": "B" * 512}).encode())).decode()
+assert len(expected_packed) > 48000, len(expected_packed)
+job_big = fl.offer_job(use, bot)
+assert job_big is not None
+ver_b, _, pieces_b, _, _, _ = job_big
+assert len(pieces_b) == math.ceil(len(expected_packed) / 24000) >= 3, len(pieces_b)
+assert all(len(p) <= 24000 for p in pieces_b)
+rebuilt = json.loads(gzip.decompress(base64.b64decode("".join(pieces_b))).decode())
+assert rebuilt == {"program": big_prog, "signature": "B" * 512}
+
+# AGAIN = 12h gating: does NOT re-offer after 8h, DOES re-offer after 12h + 1s.
+now = time.time()
+use_8h = {**use, "offered": [2000, now - 8 * 3600, [url], 0]}
+assert fl.offer_job(use_8h, bot) is None, "must not re-offer before 12h AGAIN"
+use_12h = {**use, "offered": [2000, now - (12 * 3600 + 5), [url], 0]}
+assert fl.offer_job(use_12h, bot) is not None, "must re-offer once past 12h AGAIN"
+print("UNIFIED_24H_24KB_OK")
+"""
+        res = self.run_python("-c", chunk_script)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("UNIFIED_24H_24KB_OK", res.stdout)
 
 
 if __name__ == "__main__":

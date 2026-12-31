@@ -1,4 +1,4 @@
-"""Self-hosted ntfy-compatible relay for the Antigravity family bot.
+"""Self-hosted authenticated relay for the Antigravity family bot.
 
 Endpoints:
 - GET  /_health                              -> "ok\\n" (unauthenticated)
