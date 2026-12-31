@@ -3,7 +3,7 @@
     python3 family_limit.py setup [plan file]
 
 Setup starts the family bot as a small background service. The plan file gives
-each person a number of Pros. Every 3 minutes, the bot reads how much of the
+each person a number of Pros. Every minute, the bot reads how much of the
 real weekly quota is left. A small counter on everyone's computers reports how
 many tokens they use, and each drop of the quota is split by those. The bot
 tells each person when their Pros are half used and used up, and the counter
@@ -68,17 +68,25 @@ TITLE = "Our Antigravity family plan"
 PROS = 20  # Every Pro is one twentieth of the weekly plan.
 QUOTAS = {"gemini-weekly": "Gemini", "3p-weekly": "Claude and GPT"}  # Only weekly quotas; 5-hour limits are never counted.
 WAIT_SECONDS = 5
-CHECK_SECONDS = float(os.environ.get("FAMILY_LIMIT_CHECK_SECONDS") or 180)
+CHECK_SECONDS = float(os.environ.get("FAMILY_LIMIT_CHECK_SECONDS") or 60)
+STEADY_SECONDS = 720  # Seconds (12 min) of readings that steady() looks at.
+STEADY_READINGS = max(5, math.ceil(STEADY_SECONDS / CHECK_SECONDS)) if CHECK_SECONDS > 0 else 5
 AGENT_SECONDS = 90
-MISSES = 20  # Failed checks before the owner hears about it.
+MISS_SECONDS = 3600  # Seconds (1 hour) that the quota can't be read before the owner hears about it.
+MISSES = max(20, math.ceil(MISS_SECONDS / CHECK_SECONDS)) if CHECK_SECONDS > 0 else 20  # The same in failed checks.
 SETTLE = 900  # Seconds (15 min) until a drop is first attributed, giving counters time to report.
-LOCK_AFTER = 3600  # Seconds (1 hour) until a drop (attributed or Unknown) locks permanently into final.
+LOCK_AFTER = 3600  # Seconds (1 hour) until what a drop charged to people locks permanently into final.
 LAG = 600  # Seconds (10 min) that Google may take to show a request in the quota.
+LEAD = 600  # Seconds (10 min) after a drop whose requests can still explain it, because a computer's clock can be ahead.
+SPAN_MAX = 3600  # Seconds (1 hour) to look back at most for the last change, because Google's number can move in steps.
+DEBT_HOLD = 3 * 3600  # Seconds (3 hours) after a drop that its unexplained part waits for late reports.
+FORCE_BACK = 6 * 3600  # Seconds (6 hours) before a drop whose reports share out what nobody explained in time.
 WIDE_GAP = 1800  # Seconds (30 min); wider drop spans (e.g. bot offline) cap per-user cost instead of force-scaling.
 RESET_GIFT_JUMP = 0.05  # Upward jump > 5% exceeding unfinalized drops indicates an official bonus reset gift.
 RESET_RACE_GRACE = 900  # Seconds (15 min) to wait when reset_time advances before remaining_fraction refreshes.
-AUDIT_MAX = 20  # Recent audit entries kept per quota for local family-usage.md diagnostics.
+AUDIT_MAX = 60  # Recent audit entries kept per quota. The newest of them are shown in family-usage.md.
 DAY = 86400
+KEEP = 2 * DAY  # Seconds that the details of each request are kept.
 MOVE_GRACE_DAYS = 30  # Keep dual-relay migration open up to 30 days for offline/legacy counters unless owner runs /donemove.
 RELAY_OVERLAP = 15  # Seconds of overlap when polling relays so concurrent publishes are never missed.
 RELAY_ID_CAP = 2000
@@ -91,7 +99,8 @@ OFFER_RETRY = 900  # Seconds (15 min) before retrying an update offer after an H
 CACHED, OUTPUT = 0.1, 6  # What these tokens cost next to an input token, as in Google's prices for Gemini Pro.
 UNMEASURED = 10000  # The tokens of a request without numbers.
 LEARNED = 0.01  # The part of the plan that a model must have used before its learned cost counts.
-ANOMALY = 4  # If a drop exceeds this multiple of learned cost, uncounted work happened too.
+ANOMALY = 8  # If a drop exceeds this multiple of learned cost, uncounted work happened too.
+CEILING_SLACK = 2  # How far a charge may exceed MAX_TOKEN_COST. The learned costs may not.
 MAX_TOKEN_COST = {  # Upper bound on weekly quota fraction per weighted token before a model's cost is learned.
     "Gemini": 2e-7,          # At least 5M weighted tokens per full 20-Pro week.
     "Claude and GPT": 5e-7,  # At least 2M weighted tokens per full 20-Pro week.
@@ -123,7 +132,8 @@ PROBLEMS = {  # What a counter finds when it checks itself.
               "but pausing doesn't work. Restarting Antigravity on that computer can help.",
     "tokens": "The counter sees the requests but no tokens, so an update of Antigravity has probably changed its files. Until the "
               "counter is fixed, each request counts as an average one.",
-    "broken": "Antigravity worked there, but the counter counted nothing. Until that is fixed, this use shows up as Unknown.",
+    "broken": "Antigravity worked there, but the counter counted nothing. Until that is fixed, this use is shared out "
+              "between the people who worked around that time, or goes to the owner if nobody did.",
 }
 WATCH = "Counter watch"
 WATCH_RULE = """[You are in charge of the counters, and this chat is only about them. The family bot writes here when something changes, \
@@ -344,7 +354,7 @@ def try_quota():
 
 
 def steady(readings, recent, fetched_at=None, quotas=None, omitted=None):
-    """The highest of the last 5 readings of each weekly quota, with its time.
+    """The highest reading of each weekly quota in the last 12 minutes (at least 5 readings), with its time.
 
     Google's number often drops by 1% for a few minutes and comes back.
     Readings from different weekly reset windows are never mixed.
@@ -367,7 +377,7 @@ def steady(readings, recent, fetched_at=None, quotas=None, omitted=None):
             left = 0.0
         elif omitted is not None:
             omitted.pop(name, None)
-        last = recent[name] = [*same_week, [now, left, reset]][-5:]
+        last = recent[name] = [*same_week, [now, left, reset]][-STEADY_READINGS:]
         at, left, reset = max(last, key=lambda r: r[1])
         highest.append((name, left, reset, at))
     return highest
@@ -411,7 +421,7 @@ def check():
         apply_fetched(bot, use, fetched, now)
         news = week_news(use, bot)  # Before the split starts a new week.
         quotas = use.get("quotas", {})
-        split([r for r in readings if r[3] >= quotas.get(r[0], {}).get("since", 0)], use)
+        split([r for r in readings if r[3] >= quotas.get(r[0], {}).get("since", 0)], use, plan_shares(bot))
         news += person_news(use, bot["people"], bot["owner"]) + counter_news(use, bot)
         use["unsent"] += news
         asking, pausing, offering = ask_job(use, bot), pause_jobs(use, bot), offer_job(use, bot)
@@ -631,7 +641,7 @@ def ingest_messages(messages, last, bot, use, now, moved=False, polled_topics=No
             for ago, model, count, new, cached, output, known in rows:
                 if not (count or new or cached or output) or (known and known in seen_ids):
                     continue  # A counter sends a row again if it didn't hear that it arrived.
-                size = new + CACHED * cached + OUTPUT * output or UNMEASURED * max(1, count)
+                size = weigh(count, new, cached, output)
                 quota = quota_of(model)
                 when = msg_time - 60.0 * max(0.0, ago)
                 saved = use.get("quotas", {}).get(quota)
@@ -772,7 +782,18 @@ def record(use, code):
 
 def finalized_part(quota):
     final = quota.get("final") or {}
-    return sum(final.get("used", {}).values()) + final.get("unknown", 0.0)
+    return sum(final.get("used", {}).values()) + final.get("unknown", 0.0) + held_part(quota)
+
+
+def held_part(quota):
+    """What waits for late reports after its drop was locked."""
+    return sum(part for _, _, part, _ in (quota.get("final") or {}).get("pending", ()))
+
+
+def plan_shares(bot):
+    """The Pros of everyone in the plan, and who of them is the owner."""
+    return {"owner": next((code for code, person in bot["people"].items() if person["chat"] == bot["owner"]), None),
+            "pros": {code: person["pros"] for code, person in bot["people"].items()}}
 
 
 def append_audit(quota, entry):
@@ -805,7 +826,7 @@ def reset_quota(use, name, start, left, reset, since, reason, back=False, at=Non
     quotas = use.setdefault("quotas", {})
     quota = quotas[name] = {
         "start": start, "low": start, "left": left, "reset": reset,
-        "at": since if at is None else at, "since": since,
+        "at": since if at is None else at, "since": since, "changed": since,
         "unknown": 0.0, "drops": [], "back": back, "audit": [],
     }
     for person in people.values():
@@ -830,18 +851,20 @@ def hold_reset(quota, reset, old_reset, now):
     return now - pending[0] < RESET_RACE_GRACE
 
 
-def split(readings, use):
+def split(readings, use, plan=None):
     """Splits what was used of the real weekly quota between the people.
 
     Drops wait SETTLE (15 min) for initial attribution, allow brief concurrent refinement, and lock
-    permanently into final after LOCK_AFTER (1 hour) so neither attributed shares nor Unknown can
-    ever be retroactively stolen by late reports.
+    permanently into final after LOCK_AFTER (1 hour), so late reports never change a share. What the
+    reports don't explain by then waits for late ones until DEBT_HOLD (3 hours) after the drop. The rest
+    is shared out as an estimate, so nothing stays Unknown while someone is in the plan.
     """
     now, people = time.time(), use.setdefault("people", {})
+    plan = plan or {"owner": None, "pros": dict.fromkeys(people, 1)}
     for person in people.values():
         # Each request gets a number here if an older counter or bot didn't give it one.
         person["requests"] = [[*request[:4], (request[4:] or [None])[0] or secrets.token_hex(4), *request[5:6]]
-                              for request in person["requests"] if request[0] > now - 2 * DAY]
+                              for request in person["requests"] if request[0] > now - KEEP]
     quotas = use.setdefault("quotas", {})
     for name, left, reset, at in readings:
         quota = quotas.get(name)
@@ -887,8 +910,12 @@ def split(readings, use):
                 quota.pop("pending_reset", None)
 
         if left < quota["low"]:
-            quota["drops"].append([*sorted([quota["at"], at]), quota["low"] - left])
-            quota["low"] = left
+            begin, end = sorted([quota["at"], at])
+            quota["drops"].append([begin, end, quota["low"] - left])
+            # When the number changed last. It is kept next to the drops, so that an older bot can still read those.
+            first = min(begin, max(quota.get("changed", begin), end - SPAN_MAX))
+            quota.setdefault("spans", []).append([end, first])
+            quota["changed"], quota["low"] = end, left
         else:
             if quota["low"] == quota["start"] and not finalized_part(quota):
                 quota["start"] = quota["low"] = left  # The first reading was in a short drop.
@@ -923,29 +950,127 @@ def split(readings, use):
             "costs": copy.deepcopy(use.setdefault("costs", {}).get(name, {})),
         })
         quota["drops"].sort(key=lambda drop: drop[1])
+        spans = dict(quota.get("spans", ()))
         while quota["drops"] and quota["drops"][0][1] <= now - LOCK_AFTER:
-            entry = charge(final, quota["drops"].pop(0), name, quota["since"], use, finalize=True)
+            begin, end, part = quota["drops"].pop(0)
+            if begin < use.get("deaf", 0) < end:  # The relay has forgotten the reports, so there is nothing to wait for.
+                force(final, name, quota, use, plan, [begin, end, part], now, "relay_gap")
+                continue
+            entry = charge(final, [begin, end, part, spans.get(end, begin)], name, quota["since"], use, finalize=True)
             append_audit(quota, entry)
-            if entry["unknown"] >= 0.005:
-                log_event(f"drop locked [{name}] +{entry['unknown'] * PROS:.2f} Pros unknown "
-                          f"(total {entry['part'] * PROS:.2f} Pros, reason={entry['reason']})")
+            if entry["held"] >= 0.0005:
+                log_event(f"drop locked [{name}] {entry['held'] * PROS:.2f} Pros held "
+                          f"(total {part * PROS:.2f} Pros, reason={entry['reason']})")
+        quota["spans"] = [[drop[1], spans[drop[1]]] for drop in quota["drops"] if drop[1] in spans]
+        settle_pending(final, name, quota, use, plan, now)
+        split_old_unknown(final, name, quota, use, plan, now)
         if "taken" in final:
             final["taken"] = {k: v for k, v in final["taken"].items() if k in active_ids}
         if "learned" in final:
             final["learned"] = [k for k in final["learned"] if k in active_ids]
         sums = copy.deepcopy(final)
-        quota["preview"] = [charge(sums, drop, name, quota["since"], use, finalize=False) if drop[1] <= now - SETTLE
-                            else drop_entry(drop, "waiting", "waiting") for drop in quota["drops"]]
+        quota["preview"] = [charge(sums, [*drop, spans.get(drop[1], drop[0])], name, quota["since"], use)
+                            if drop[1] <= now - SETTLE else drop_entry(drop, "waiting", "waiting") for drop in quota["drops"]]
         quota["unknown"] = sums["unknown"]
         use.setdefault("costs", {})[name] = sums["costs"]
         for code, person in people.items():
             person["used"][name] = sums["used"].get(code, 0.0)
 
 
-def drop_entry(drop, state, reason, shares=None, unknown=0.0):
-    begin, end, part = drop
+def drop_entry(drop, state, reason, shares=None, unknown=0.0, held=0.0):
+    begin, end, part, *_ = drop
     return {"kind": "drop", "begin": begin, "end": end, "part": part, "state": state,
-            "shares": shares or {}, "unknown": unknown, "reason": reason}
+            "shares": shares or {}, "unknown": unknown, "held": held, "reason": reason}
+
+
+def settle_pending(final, name, quota, use, plan, now):
+    """Late reports pay for held parts, as far as their requests can explain them. After DEBT_HOLD, the rest is shared out."""
+    held, final["pending"] = final.get("pending", []), []
+    for begin, end, part, first in sorted(held, key=lambda drop: drop[1]):
+        if now - end >= DEBT_HOLD:
+            force(final, name, quota, use, plan, [begin, end, part], now, "forced")
+            continue
+        # This puts what is still open back into final["pending"].
+        entry = charge(final, [begin, end, part, first], name, quota["since"], use, finalize=True, capped=True)
+        if (paid := sum(entry["shares"].values())) > 1e-9:
+            append_audit(quota, drop_entry([begin, end, paid], "locked", "repaid", shares=entry["shares"]))
+            if paid >= 0.0005:
+                log_event(f"repaid [{name}] {paid * PROS:.2f} Pros -> {short_codes(entry['shares'])}")
+
+
+def force(final, name, quota, use, plan, drop, now, reason):
+    """Shares out for good what no report has explained, and notes it."""
+    begin, end, part = drop
+    shares = force_assign(final, name, quota["since"], use, plan, part, end, now)
+    append_audit(quota, drop_entry(drop, "locked", reason, shares=shares, unknown=0.0 if shares else part))
+    if part >= 0.0005:
+        log_event(f"{reason} [{name}] {part * PROS:.2f} Pros -> {short_codes(shares)}")
+
+
+def force_assign(final, name, since, use, plan, part, end, now):
+    """Shares a part out by what everyone's requests cost from FORCE_BACK before a drop until DEBT_HOLD after it."""
+    known = learned_costs(final["costs"], name)
+    start, stop = max(end - FORCE_BACK, since), min(now, end + DEBT_HOLD)
+    rows = [(r[4], code, token_cost(known, r[2]) * r[3]) for code in plan["pros"]
+            for r in use["people"].get(code, {}).get("requests", ()) if r[1] == name and start <= r[0] <= stop]
+    weights = {}
+    for _, code, cost in rows:
+        weights[code] = weights.get(code, 0.0) + cost
+    if total := sum(weights.values()):
+        taken = final.setdefault("taken", {})
+        for number, _, cost in rows:  # These requests have now paid for this, so they pay less for other drops.
+            taken[number] = taken.get(number, 0.0) + part * cost / total
+    return estimate(final, use, plan, part, weights)
+
+
+def estimate(final, use, plan, part, weights):
+    """Charges a part to people by weight. Without any weight the owner gets it, or else everyone by their Pros."""
+    if not sum(weights.values()):
+        weights = {plan["owner"]: 1} if plan["owner"] else plan["pros"]
+    total, forced = sum(weights.values()), final.setdefault("forced", {})
+    shares = {code: part * weight / total for code, weight in weights.items() if weight}
+    for code, share in shares.items():
+        record(use, code)  # The owner may have no counter yet.
+        final["used"][code] = final["used"].get(code, 0.0) + share
+        forced[code] = forced.get(code, 0.0) + share
+    if not shares:  # Nobody is in the plan. This is the only use that stays Unknown.
+        final["unknown"] += part
+        final["nobody"] = final.get("nobody", 0.0) + part
+    return shares
+
+
+def split_old_unknown(final, name, quota, use, plan, now):
+    """Shares out what an older bot has left as Unknown this week. That is all beyond what this one has left itself."""
+    if not plan["pros"]:
+        final["nobody"] = final["unknown"]
+    old = left = final["unknown"] - final.get("nobody", 0.0)
+    if old <= 1e-9:
+        return
+    final["unknown"], before = final.get("nobody", 0.0), dict(final.get("forced", {}))
+    for entry in quota.get("audit", ()):  # Of the newest drops, the time and the requests are known.
+        part = min(entry.get("unknown", 0.0), left)
+        if part > 1e-9 and entry["end"] - FORCE_BACK > now - KEEP:
+            shares = force_assign(final, name, quota["since"], use, plan, part, entry["end"], now)
+            entry["shares"] = {code: entry["shares"].get(code, 0.0) + shares.get(code, 0.0) for code in {**entry["shares"], **shares}}
+            entry["unknown"] -= part
+            left -= part
+    if left > 1e-9:  # For the others, this week's tokens have to do.
+        known = learned_costs(final["costs"], name)
+        estimate(final, use, plan, left, {code: sum(
+            token_cost(known, model) * weigh(*counts)
+            for model, counts in use["people"].get(code, {}).get("tokens", {}).get(name, {}).items()) for code in plan["pros"]})
+    log_event(f"old unknown split [{name}] {old * PROS:.2f} Pros -> "
+              f"{short_codes(code for code, part in final['forced'].items() if part > before.get(code, 0.0))}")
+
+
+def short_codes(codes):
+    """For the log. The whole code is private."""
+    return ", ".join(sorted(code[:6] for code in codes)) or "nobody"
+
+
+def weigh(count, new, cached, output):
+    """The size of requests in new input tokens."""
+    return new + CACHED * cached + OUTPUT * output or UNMEASURED * max(1, count)
 
 
 def max_rate(quota, model):  # Opus (1e-6) and Argon (4e-7) carry higher per-token quota billing.
@@ -958,36 +1083,36 @@ def learned_costs(costs, quota):
             if cost[0] >= LEARNED and cost[1] and cost[0] / cost[1] <= max_rate(quota, name) * (1 + 1e-9)}
 
 
-def charge(sums, drop, name, since, use, finalize=False):
+def charge(sums, drop, name, since, use, finalize=False, capped=False):
     """Adds one drop to the people who worked in its tight window, by what their requests cost.
 
-    Uses a strict [max(begin - LAG, since), end] lookback (never sweeping back hours for small drops).
-    When finalize=True (drop reached LOCK_AFTER), any unmatched or anomalous excess locks permanently
-    into sums["unknown"]. Wide-gap drops (bot offline > WIDE_GAP) cap each matched user at plausible
-    token cost and send any excess to Unknown instead of force-scaling onto bystanders.
+    The window goes from LAG before the last change of the quota to LEAD after the drop. A drop far above what the
+    requests in it can cost, or over a wide gap (bot offline > WIDE_GAP), charges each request at most its plausible
+    cost. When finalize=True (drop reached LOCK_AFTER), what is left over goes to sums["pending"] to wait for late
+    reports. capped=True lets those pay for it: only up to their plausible cost, and without learning from it.
     """
-    begin, end, part = drop
-    first = max(begin - LAG, since)
+    begin, end, part, *rest = drop
+    first = rest[0] if rest else begin
     rows = [(r[4], code, r[2], r[3]) for code, person in use["people"].items()
-            for r in person["requests"] if r[1] == name and first <= r[0] <= end]
-    forgotten = begin < use.get("deaf", 0) < end
+            for r in person["requests"] if r[1] == name and max(first - LAG, since) <= r[0] <= end + LEAD]
+    if not rows:
+        if not finalize:
+            return drop_entry(drop, "settling", "settling")
+        sums.setdefault("pending", []).append([begin, end, part, first])
+        return drop_entry(drop, "held", "no_reports", held=part)
     wide_gap = (end - begin) > WIDE_GAP
-    if not rows or forgotten:
-        lost = part if (forgotten or finalize) else 0.0
-        sums["unknown"] += lost
-        return drop_entry(drop, "locked" if (finalize or forgotten) else "settling",
-                          "relay_gap" if forgotten else ("no_reports" if finalize else "settling"), unknown=lost)
     known = learned_costs(sums["costs"], name)
     costs = [token_cost(known, model) * size for _, _, model, size in rows]
     # What earlier drops have taken for a request is paid. Else someone would pay again for the one who works right after them.
     taken_by_id = sums.setdefault("taken", {})
     taken = [taken_by_id.get(number, 0.0) for number, *_ in rows]
     total_taken = sum(taken)
-    ceilings = [max_rate(name, model) * size for _, _, model, size in rows]
+    plausible = [max_rate(name, model) * size for _, _, model, size in rows]
+    ceilings = [CEILING_SLACK * cost for cost in plausible]
     max_cost = [min(ceil, ANOMALY * cost) if model in known else ceil
                 for (_, _, model, *_), cost, ceil in zip(rows, costs, ceilings)]
 
-    anomalous = wide_gap or (total_taken + part > sum(max_cost) + 1e-12)
+    anomalous = capped or wide_gap or (total_taken + part > sum(max_cost) + 1e-12)
     if anomalous:
         left = [max(0.0, (min(cost, ceil) if model in known else ceil) - before)
                 for (_, _, model, *_), cost, ceil, before in zip(rows, costs, ceilings, taken)]
@@ -1010,10 +1135,12 @@ def charge(sums, drop, name, since, use, finalize=False):
             taken_by_id[number] = before + share
             shares_by_code[code] = shares_by_code.get(code, 0.0) + share
             active.append((*row, before))
-    unknown_added = excess if (excess > 0 and finalize) else 0.0
-    sums["unknown"] += unknown_added
+    held = excess if finalize and excess > 1e-12 else 0.0
+    if held:
+        sums.setdefault("pending", []).append([begin, end, held, first])
 
-    if not anomalous and len({(code, model) for _, code, model, *_ in active}) == 1:
+    teaches = not anomalous and total_taken + part <= sum(plausible) + 1e-12
+    if teaches and len({(code, model) for _, code, model, *_ in active}) == 1:
         # One person worked with only one model, so this is what it really costs.
         learned = sums.setdefault("learned", [])
         seen = set(learned)
@@ -1031,7 +1158,7 @@ def charge(sums, drop, name, since, use, finalize=False):
                 sums["costs"][model] = [used + charged, size + add_size]
                 learned += [row[0] for row in new]
     reason = (("wide_gap" if wide_gap else "capped_anomaly") if finalize else "settling_excess") if excess > 1e-9 else "matched"
-    return drop_entry(drop, "locked" if finalize else "settling", reason, shares=shares_by_code, unknown=unknown_added)
+    return drop_entry(drop, "locked" if finalize else "settling", reason, shares=shares_by_code, held=held)
 
 
 def token_cost(known, model):
@@ -1108,9 +1235,12 @@ def week_news(use, bot):
             lines.append(f"I started counting when {quota['start'] * 100:.0f}% was left.")
         for code, person in bot["people"].items():
             _, percent = share_of(use, code, person, name)
-            lines.append(f"\n{person['name']}: {percent}% of {pros(person['pros'])} used")
+            lines.append(f"\n{person['name']}: {percent}% of {pros(person['pros'])} used{estimated(quota, code)}")
             lines += token_lines(use, code, name)
-        lines.append(f"\nUnknown: {quota['unknown'] * 100:.0f}% of the plan was used without a counter")
+        if (held := held_part(quota)) >= 0.005:
+            lines.append(f"\n{held * 100:.0f}% of the plan still waits for late reports")
+        if quota["unknown"] >= 0.005:
+            lines.append(f"\nUnknown: {quota['unknown'] * 100:.0f}% of the plan was used while nobody was in it")
         messages.append([bot["owner"], "\n".join(lines)])
     return messages
 
@@ -1170,6 +1300,12 @@ def share_of(use, code, person, name):
     part = use.get("people", {}).get(code, {}).get("used", {}).get(name, 0.0)
     share = person["pros"] / PROS
     return round(part * PROS, 1), (int(part / share * 100 + 1e-6) if share else 0)
+
+
+def estimated(quota, code):
+    """How much of someone's use is only an estimate, for the owner."""
+    part = round((quota.get("final") or {}).get("forced", {}).get(code, 0.0) * PROS, 1)
+    return f", {part:g} estimated" if part else ""
 
 
 def shares(use, code, person):
@@ -1931,7 +2067,7 @@ def plan_text(use):
     for name, quota in use.get("quotas", {}).items():
         lines.append(quota_line(name, quota["left"], quota["reset"]))
         if quota["unknown"] >= 0.005:
-            lines.append(f"Unknown: {quota['unknown'] * 100:.0f}% of {name} was used without a counter")
+            lines.append(f"Unknown: {quota['unknown'] * 100:.0f}% of {name} was used while nobody was in the plan")
     return "\n".join(lines)
 
 
@@ -1942,12 +2078,14 @@ def who_used_what(use, people):
         lines = [quota_line(name, quota["left"], quota["reset"])]
         for code, person in people.items():
             used, percent = share_of(use, code, person, name)
-            lines.append(f"- {person['name']}: {used:g} of {pros(person['pros'])} ({percent}%)"
+            lines.append(f"- {person['name']}: {used:g} of {pros(person['pros'])} ({percent}%){estimated(quota, code)}"
                          + ("" if computers_of(use, code) else ", no counter yet"))
         used = {code: person["used"].get(name, 0.0) for code, person in use["people"].items()}
-        waiting_part = max(0.0, quota["start"] - quota["low"] - quota["unknown"] - sum(used.values()))
+        held = held_part(quota)
+        waiting_part = max(0.0, quota["start"] - quota["low"] - quota["unknown"] - held - sum(used.values()))
         for what, part in (("Taken out of the plan", sum(part for code, part in used.items() if code not in people)),
-                           ("Unknown, used without a counter", quota["unknown"]),
+                           ("Unknown, used while nobody was in the plan", quota["unknown"]),
+                           ("Waits up to 3 hours for late reports, then is shared out", held),
                            ("New, waits for the counters", waiting_part),
                            ("Used before I started counting", 1.0 - quota["start"])):
             if part >= 0.005:
@@ -1961,11 +2099,12 @@ def audit_text(use, people):
     names = {code: person["name"] for code, person in people.items()}
     sections = []
     for name, quota in use.get("quotas", {}).items():
-        entries = [*(quota.get("audit") or ()), *(quota.get("preview") or ())]
+        entries = [item for item in (*(quota.get("audit") or ()), *(quota.get("preview") or ())[-5:])
+                   if item.get("kind") == "reset" or item["part"] >= 0.0005][-20:]  # With a check a minute, many are tiny.
         if not entries:
             continue
         lines = [f"Recent {name} drops (audit):"]
-        for item in entries[-AUDIT_MAX:]:
+        for item in entries:
             if item.get("kind") == "reset":
                 lines.append(f"- {day_time(item['at'])} [reset:{item['reason']}] "
                              f"start={item['start'] * 100:.0f}%, left={item['left'] * 100:.0f}%")
@@ -1974,9 +2113,12 @@ def audit_text(use, people):
                 total_pros = round(item["part"] * PROS, 2)
                 bits = [f"{names.get(code, code[:6])} {round(val * PROS, 2):g}"
                         for code, val in item.get("shares", {}).items() if val >= 0.0005]
+                if item.get("held", 0.0) >= 0.0005:
+                    bits.append(f"held {round(item['held'] * PROS, 2):g}")
                 if item.get("unknown", 0.0) >= 0.0005:
                     bits.append(f"Unknown {round(item['unknown'] * PROS, 2):g}")
-                lines.append(f"- {span} {total_pros:g} Pros [{item['state']}:{item['reason']}] -> {', '.join(bits) or 'unassigned'}")
+                lines.append(f"- {span} {total_pros:g} Pros [{item['state']}:{item['reason']}] -> "
+                             + (", ".join(bits) or ("less than 0.01 each" if item.get("shares") else "unassigned")))
         sections.append("\n".join(lines))
     return "\n\n".join(sections)
 
