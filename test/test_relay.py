@@ -257,15 +257,18 @@ class RelayTest(unittest.TestCase):
         self.assertEqual(self.messages("/t1,t2/json?poll=1&since=1h", tok), ["msg-t1-later"])
         self.assertEqual(self.messages("/t1-pause/json?poll=1&since=latest", tok), ["{}"])
 
-    def test_twelve_hour_retention_cutoff(self):
+    def test_twenty_four_hour_retention_cutoff(self):
         tok = self.claim_new()
         self.now = 1_770_000_000.0
         self.req("/t1", "POST", b"expired-soon", token=tok)
-        self.now += 6 * 3600
+        self.now += 12 * 3600
         self.req("/t1", "POST", b"still-fresh", token=tok)
-        self.now += 6 * 3600 + 1
+        self.now += 12 * 3600 - 1  # 24h - 1s after first message: still readable.
+        self.assertEqual(self.messages("/t1/json?poll=1&since=all", tok), ["expired-soon", "still-fresh"])
+        self.assertEqual(self.messages("/t1/json?poll=1&since=24h", tok), ["expired-soon", "still-fresh"])
 
-        for query in ("since=all", "since=24h", "since=0", "since=latest"):
+        self.now += 6  # 24h + 5s after first message: expired.
+        for query in ("since=all", "since=48h", "since=24h", "since=0", "since=latest"):
             self.assertEqual(self.messages(f"/t1/json?poll=1&{query}", tok), ["still-fresh"])
 
     def test_topic_validation_body_size_limits_and_poll_validation(self):
@@ -282,8 +285,8 @@ class RelayTest(unittest.TestCase):
                       "/t1/json?poll=1&since=99999999999", "/t1/json?poll=1&since=1234567890123", "/t1/json?poll=1&since=1000000h"):
             self.assertEqual(self.req(query, token=tok)[0], 400, query)
 
-        self.assertEqual(self.req("/t1", "POST", b"a" * 4096, token=tok)[0], 200)
-        self.assertEqual(self.req("/t1", "POST", b"a" * 4097, token=tok)[0], 413)
+        self.assertEqual(self.req("/t1", "POST", b"a" * 32768, token=tok)[0], 200)
+        self.assertEqual(self.req("/t1", "POST", b"a" * 32769, token=tok)[0], 413)
         underscore_topic = "_" + "A" * 31
         self.assertEqual(self.req(f"/{underscore_topic}", "POST", b"ok", token=tok)[0], 200)
         self.assertEqual(self.req(f"/{underscore_topic}/json?poll=1&since=latest", token=tok)[0], 200)
@@ -361,7 +364,10 @@ class RelayTest(unittest.TestCase):
         self.assertEqual([m["message"] for m in fs_store.poll(["sam"], 0)], ["old-1", "old-2", "old-3"])
         self.assertEqual([m["message"] for m in fs_store.poll(["sam"], None)], ["old-3"])
 
-        self.now += 12 * 3600 + 5
+        self.now += 12 * 3600 + 5  # Still within 24h retention: old messages remain readable.
+        self.assertEqual([m["message"] for m in fs_store.poll(["sam"], 0)], ["old-1", "old-2", "old-3"])
+
+        self.now += 12 * 3600  # Now 24h + 5s after old-1..old-3: expired and swept in batches of 2.
         m4 = fs_store.publish("sam", "fresh-4")
         self.assertEqual([m["message"] for m in fs_store.poll(["sam"], 0)], ["fresh-4"])
         self.assertEqual([m["message"] for m in fs_store.poll(["sam"], None)], ["fresh-4"])

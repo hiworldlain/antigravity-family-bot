@@ -10,9 +10,9 @@ tells each person when their Pros are half used and used up, and the counter
 then pauses them. The family's group hears when a weekly quota runs out or
 resets, and the owner gets the week's total an hour before each reset.
 
-Each counter also checks local logs every 5 minutes and updates once an hour,
-and the owner hears when one is broken. A new version of the counter goes to
-everyone when the owner says yes.
+Each counter also checks local logs every 2 minutes on your own relay (every 5 minutes
+on ntfy.sh) and updates once an hour, and the owner hears when one is broken. A new version of
+the counter goes to everyone when the owner says yes.
 
 Commands and numbers are answered here, without AI. Anything else goes to the
 Hermes profile "family-agent" with all of its tools off, so that nobody in the
@@ -74,12 +74,12 @@ STEADY_READINGS = max(5, math.ceil(STEADY_SECONDS / CHECK_SECONDS)) if CHECK_SEC
 AGENT_SECONDS = 90
 MISS_SECONDS = 3600  # Seconds (1 hour) that the quota can't be read before the owner hears about it.
 MISSES = max(20, math.ceil(MISS_SECONDS / CHECK_SECONDS)) if CHECK_SECONDS > 0 else 20  # The same in failed checks.
-SETTLE = 900  # Seconds (15 min) until a drop is first attributed, giving counters time to report.
-LOCK_AFTER = 3600  # Seconds (1 hour) until what a drop charged to people locks permanently into final.
+SETTLE = 300  # Seconds (5 min) until a drop is first attributed, giving counters time to report.
+LOCK_AFTER = 1200  # Seconds (20 min) until what a drop charged to people locks permanently into final.
 LAG = 600  # Seconds (10 min) that Google may take to show a request in the quota.
 LEAD = 600  # Seconds (10 min) after a drop whose requests can still explain it, because a computer's clock can be ahead.
 SPAN_MAX = 3600  # Seconds (1 hour) to look back at most for the last change, because Google's number can move in steps.
-DEBT_HOLD = 3 * 3600  # Seconds (3 hours) after a drop that its unexplained part waits for late reports.
+DEBT_HOLD = 3600  # Seconds (1 hour) after a drop that its unexplained part waits for late reports.
 FORCE_BACK = 6 * 3600  # Seconds (6 hours) before a drop whose reports share out what nobody explained in time.
 WIDE_GAP = 1800  # Seconds (30 min); wider drop spans (e.g. bot offline) cap per-user cost instead of force-scaling.
 RESET_GIFT_JUMP = 0.05  # Upward jump > 5% exceeding unfinalized drops indicates an official bonus reset gift.
@@ -421,11 +421,12 @@ def check():
     with use_lock:
         now, bot, use = time.time(), load(BOT), load(USE)
         apply_fetched(bot, use, fetched, now)
+        plan = plan_shares(bot)
         if use.get("quotas"):
-            split([], use)  # Settle pre-reset drops with freshly fetched reports before weekly summary or rollover.
+            split([], use, plan)  # Settle pre-reset drops with freshly fetched reports before weekly summary or rollover.
         news = week_news(use, bot)  # Before the split starts a new week.
         quotas = use.get("quotas", {})
-        split([r for r in readings if r[3] >= quotas.get(r[0], {}).get("since", 0)], use, plan_shares(bot))
+        split([r for r in readings if r[3] >= quotas.get(r[0], {}).get("since", 0)], use, plan)
         news += person_news(use, bot["people"], bot["owner"]) + counter_news(use, bot)
         use["unsent"] += news
         del use["unsent"][:-100]
@@ -713,8 +714,9 @@ def apply_fetched(bot, use, fetched, now):
         return
     main_msgs, main_topics = fetched["main"]
     if main_msgs is not None:
-        if now - use.get("heard", now) > DAY / 2:
-            use["deaf"] = now - DAY / 2  # The relay has forgotten what came before this.
+        retention = DAY if active_relay(bot)[0] != DEFAULT_RELAY else DAY / 2
+        if now - use.get("heard", now) > retention:
+            use["deaf"] = now - retention  # The relay has forgotten what came before this.
         use["heard"] = now
         use["last"] = ingest_messages(main_msgs, last_seen(use, bot), bot, use, now, moved=True, polled_topics=main_topics)
     if not (move := use.get("move")):
@@ -871,9 +873,9 @@ def hold_reset(quota, reset, old_reset, now):
 def split(readings, use, plan=None):
     """Splits what was used of the real weekly quota between the people.
 
-    Drops wait SETTLE (15 min) for initial attribution, allow brief concurrent refinement, and lock
-    permanently into final after LOCK_AFTER (1 hour), so late reports never change a share. What the
-    reports don't explain by then waits for late ones until DEBT_HOLD (3 hours) after the drop. The rest
+    Drops wait SETTLE (5 min) for initial attribution, allow brief concurrent refinement, and lock
+    permanently into final after LOCK_AFTER (20 min), so late reports never change a share. What the
+    reports don't explain by then waits for late ones until DEBT_HOLD (1 hour) after the drop. The rest
     is shared out as an estimate, so nothing stays Unknown while someone is in the plan.
     """
     now, people = time.time(), use.setdefault("people", {})
@@ -1028,15 +1030,11 @@ def force_assign(final, name, since, use, plan, part, end, now):
     """Shares a part out by what everyone's requests cost from FORCE_BACK before a drop until DEBT_HOLD after it."""
     known = learned_costs(final["costs"], name)
     start, stop = max(end - FORCE_BACK, since), min(now, end + DEBT_HOLD)
-    rows = [(r[4], code, token_cost(known, r[2]) * r[3]) for code in plan["pros"]
+    rows = [(code, token_cost(known, r[2]) * r[3]) for code in plan["pros"]
             for r in use["people"].get(code, {}).get("requests", ()) if r[1] == name and start <= r[0] <= stop]
     weights = {}
-    for _, code, cost in rows:
+    for code, cost in rows:
         weights[code] = weights.get(code, 0.0) + cost
-    if total := sum(weights.values()):
-        taken = final.setdefault("taken", {})
-        for number, _, cost in rows:  # These requests have now paid for this, so they pay less for other drops.
-            taken[number] = taken.get(number, 0.0) + part * cost / total
     return estimate(final, use, plan, part, weights)
 
 
@@ -1104,9 +1102,9 @@ def charge(sums, drop, name, since, use, finalize=False, capped=False):
     """Adds one drop to the people who worked in its tight window, by what their requests cost.
 
     The window goes from LAG before the last change of the quota to LEAD after the drop. A drop far above what the
-    requests in it can cost, or over a wide gap (bot offline > WIDE_GAP), charges each request at most its plausible
-    cost. When finalize=True (drop reached LOCK_AFTER), what is left over goes to sums["pending"] to wait for late
-    reports. capped=True lets those pay for it: only up to their plausible cost, and without learning from it.
+    requests in it can cost, or over a wide gap (bot offline > WIDE_GAP), charges each learned request at most its
+    learned cost. When finalize=True (drop reached LOCK_AFTER), what is left over goes to sums["pending"] to wait for
+    late reports. capped=True lets those repay up to max_cost (unless a true anomaly or wide gap applies), without learning.
     """
     begin, end, part, *rest = drop
     first = rest[0] if rest else begin
@@ -1129,10 +1127,14 @@ def charge(sums, drop, name, since, use, finalize=False, capped=False):
     max_cost = [min(ceil, ANOMALY * cost) if model in known else ceil
                 for (_, _, model, *_), cost, ceil in zip(rows, costs, ceilings)]
 
-    anomalous = capped or wide_gap or (total_taken + part > sum(max_cost) + 1e-12)
+    true_anomaly = wide_gap or (total_taken + part > sum(max_cost) + 1e-12)
+    anomalous = capped or true_anomaly
     if anomalous:
-        left = [max(0.0, (min(cost, ceil) if model in known else ceil) - before)
-                for (_, _, model, *_), cost, ceil, before in zip(rows, costs, ceilings, taken)]
+        # Late repayments (capped=True) may explain up to max_cost (ANOMALY * learned cost, bounded by ceiling),
+        # while true anomalies / wide gaps still cap learned models at 1x learned cost to protect bystanders.
+        caps = [min(cost, ceil) if (model in known and true_anomaly) else mc
+                for (_, _, model, *_), cost, ceil, mc in zip(rows, costs, ceilings, max_cost)]
+        left = [max(0.0, cap - before) for cap, before in zip(caps, taken)]
         charged = min(part, sum(left))
         excess = part - charged
     else:
@@ -2108,7 +2110,7 @@ def who_used_what(use, people):
         waiting_part = max(0.0, quota["start"] - quota["low"] - quota["unknown"] - held - sum(used.values()))
         for what, part in (("Taken out of the plan", sum(part for code, part in used.items() if code not in people)),
                            ("Unknown, used while nobody was in the plan", quota["unknown"]),
-                           ("Waits up to 3 hours for late reports, then is shared out", held),
+                           ("Waits up to 1 hour for late reports, then is shared out", held),
                            ("New, waits for the counters", waiting_part),
                            ("Used before I started counting", 1.0 - quota["start"])):
             if part >= 0.005:
@@ -2209,8 +2211,8 @@ def own_counter(bot, code):
 def send_counter(bot, chat, code):
     note = ("This file is only for you. It counts the tokens you use in Antigravity. If the owner wants that, it also pauses "
             "Antigravity when your Pros are used up. It looks in Antigravity's local chat databases for those numbers. What you "
-            "write is never sent. Every 5 minutes it checks local logs (sending nothing when idle) and once an hour it checks for "
-            "updates signed on the owner's computer.")
+            "write is never sent. Every 2 minutes on your own relay (every 5 minutes on ntfy.sh) it checks local logs (sending "
+            "nothing when idle) and once an hour it checks for updates signed on the owner's computer.")
     edge = secrets.token_hex(16)
     fields = "".join(f'--{edge}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'
                      for key, value in {"chat_id": chat, "caption": note}.items())

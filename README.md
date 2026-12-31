@@ -48,7 +48,7 @@ Tell the agent what its job is. Copy `agent/SOUL.md` from this repository to `~/
 
 **3. Make the bot.** In Telegram, send `/newbot` to [@BotFather](https://t.me/BotFather) and follow the steps. Copy the token it gives you, and keep it private. Don't use your own Hermes bot, and don't put this token into Hermes.
 
-**4. (Optional) Deploy your own private relay.** By default the counters and the bot talk through [ntfy.sh](https://ntfy.sh), which allows 250 messages a day per home IP. To run your own authenticated relay with no 250/day limit on Google Cloud's free Starter Tier (Cloud Run + Firestore), deploy `relay/`:
+**4. (Optional) Deploy your own private relay.** By default the counters and the bot talk through [ntfy.sh](https://ntfy.sh), which allows 250 messages a day per home IP. To run your own authenticated relay with no 250/day limit on Google Cloud's free Starter Tier (Cloud Run + Firestore — 24-hour message retention, 32 KB payloads, up to 5,000 posts/topic/day, and faster 2-minute counter checks), deploy `relay/`:
 
 ```
 ./relay/deploy.sh
@@ -99,7 +99,7 @@ Then each person does this:
 
 1. Tap **Join** under the bot's message in the group, press **Start** and choose their name. The bot tells you who has joined. Only people in the group can do this. If the button is far up, write `/join` in the group to get it again. For someone else, `/usage` shows you a private link that works for one person.
 2. On each computer where they use Antigravity, also if it is only controlled from a phone, save the `family-counter.js` file from the bot in Downloads, and paste the one line that the bot sends into Terminal or PowerShell. Nothing else has to be installed, because it uses the Node.js inside Antigravity.
-3. Restart Antigravity (you can delete the downloaded `family-counter.js` copy afterward, since it holds your private token and has been copied into `~/.family-counter`). A Mac also says that software from Google can run in the background. That is the counter, which checks local Antigravity logs every 5 minutes (sending nothing when idle) and checks for signed updates once an hour.
+3. Restart Antigravity (you can delete the downloaded `family-counter.js` copy afterward, since it holds your private token and has been copied into `~/.family-counter`). A Mac also says that software from Google can run in the background. That is the counter, which checks local Antigravity logs every 2 minutes on your own relay (every 5 minutes on `ntfy.sh`), sending nothing when idle, and checks for signed updates once an hour.
 
 They can send the bot `/usage` to see their share, and `/counter` to get the file and the line again. To take the counter off a computer: run `~/.family-counter/run remove` in Terminal on a Mac, or `& "$HOME\.family-counter\run.cmd" remove` in PowerShell on Windows. Someone who only has the `agy` command, without the app, needs [Node.js](https://nodejs.org) and runs `node ~/Downloads/family-counter.js`. Node.js 18 is enough to count. From 22.13 on, the counter also reads SQLite `gen_metadata` directly and notices when it is broken.
 
@@ -114,15 +114,15 @@ Google reports how much of each weekly quota (`gemini-weekly` and `3p-weekly`) i
 - **Big jobs count more.** A cached input token counts as a tenth of a new one, and an output token as six, like in Google's prices for Gemini Pro.
 - **Heavy models count more.** At first, Flash, Haiku and GPT-OSS models count as a quarter of the others. When one person works with only one model, the bot learns from the real quota what that model costs, and uses that when people work at the same time. First-party Antigravity models (`auto`, `Orchestrator`, `Neon`, `Carbon`, `Hydrogen`, `Helium`, `Argon`, `Genie`) are counted under Gemini; third-party models (`Claude`, `GPT`) are counted under Claude and GPT.
 - **One Pro is always a twentieth (5%) of the weekly plan.** Google doesn't publish a number of credits for this quota, only the percent that is left, so the bot counts in Pros. Even if the bot starts mid-week, a Pro keeps its real size and usage from before the bot started is shown separately rather than shrinking anyone's Pros.
-- **Shares are ~15 minutes behind, and what is charged locks after 1 hour.** Google's number can wobble by 1–2% and come back, so the bot waits 15 minutes for a drop to settle and allows brief concurrent refinement before it locks the drop. A later report never changes a share that is locked.
+- **Drops settle after 5 minutes, and what is charged locks after 20 minutes.** Google's number can wobble by 1–2% and come back, so the bot waits for a drop to steady and settle (5 minutes) and allows brief concurrent refinement before it locks the drop at 20 minutes. A later report never changes a share that is locked.
 - **Every bit of use is charged to someone.** The bot goes through these steps for each drop of the quota:
 
   | When | What the bot does |
   | --- | --- |
-  | 15 minutes to 1 hour after the drop | Splits it between the requests that fit in time (from 10 minutes before the last change of the quota to 10 minutes after the drop), each up to what it can plausibly cost |
-  | Until 3 hours after | What is left waits for late reports from that time, and they pay for it |
-  | At 3 hours, if someone worked | The rest is shared out by the tokens that everyone used from 6 hours before the drop until then |
-  | At 3 hours, if nobody worked | The rest goes to you, the owner. If you aren't in the plan, everyone pays by their Pros |
+  | 5 minutes to 20 minutes after the drop | Splits it between the requests that fit in time (from 10 minutes before the last change of the quota to 10 minutes after the drop), each up to what it can plausibly cost |
+  | Until 1 hour after | What is left waits for late reports from that time, and they pay for it |
+  | At 1 hour, if someone worked | The rest is shared out by the tokens that everyone used from 6 hours before the drop until then |
+  | At 1 hour, if nobody worked | The rest goes to you, the owner. If you aren't in the plan, everyone pays by their Pros |
 
   In your `/usage`, the last two steps are marked, like `0.8 of 5 Pros (16%), 0.4 estimated`. Others see only their total. "Unknown" is left only for use while nobody was in the plan.
 - **Clean resets on scheduled rollovers and bonus quota gifts.** When a weekly quota resets on schedule, refills back to 100% from an official bonus gift, or jumps up past recent unfinalized drops, the bot hard-clears that quota's prior shares, drops, tokens, and Unknowns and blocks pre-reset requests from bleeding into the new cycle. Any inconsistent state auto-heals on check, and the owner can run `/reset` in private if needed.
@@ -130,7 +130,7 @@ Google reports how much of each weekly quota (`gemini-weekly` and `3p-weekly`) i
   - Someone without a counter, or with a broken one, uses up the Pros of the people who work at the same time, or yours.
   - Your own Remote Agents count for you while nobody else works, so you can reach 50% or 100% and be paused by them. Give yourself more Pros, or send `/pause off`.
   - While others work, Remote Agents are charged to them as well, by their tokens.
-  - An estimate can come up to 3 hours late, and so can the message and the pause that follow from it.
+  - An estimate can come up to 1 hour late, and so can the message and the pause that follow from it.
 
   Each step is recorded with its reason in `family-usage.md` and in `bot.log`.
 - **It is an estimate.** The total is Google's, but each person's part is worked out from the tokens.
@@ -139,7 +139,7 @@ Google reports how much of each weekly quota (`gemini-weekly` and `3p-weekly`) i
 
 ## Broken counters and new versions
 
-Every 5 minutes, each counter checks local Antigravity conversation databases (including active sessions) to catch any turns that hooks missed, compares how many requests Antigravity recorded with how many were counted, and sends nothing over the network when idle (checking once an hour for signed counter updates):
+Every 2 minutes on your own relay (every 5 minutes on `ntfy.sh`), each counter checks local Antigravity conversation databases (including active sessions) to catch any turns that hooks missed, compares how many requests Antigravity recorded with how many were counted, and sends nothing over the network when idle (checking once an hour for signed counter updates):
 
 | Did Antigravity work? | Was it counted? | What you hear |
 | --- | --- | --- |

@@ -3,7 +3,7 @@
 Endpoints:
 - GET  /_health                              -> "ok\\n" (unauthenticated)
 - POST /_claim   {"token": "...", "claim": "..."} -> claims an unclaimed relay once (409 thereafter)
-- POST /{topic}  <raw message <= 4096 bytes> -> stores message for 12h (requires Authorization: Bearer <token>)
+- POST /{topic}  <raw message <= 32768 bytes> -> stores message for 24h (requires Authorization: Bearer <token>)
 - GET  /{t1,t2,...}/json?poll=1&since=...    -> NDJSON messages (since: unix seconds | Nh | latest | all)
 
 Uses Firestore on Cloud Run (when K_SERVICE or FIRESTORE_DATABASE is set unless RELAY_STORAGE=memory),
@@ -32,8 +32,8 @@ if VENDOR.is_dir() and str(VENDOR) not in sys.path:
     sys.path.insert(0, str(VENDOR))
 
 NS = 1_000_000_000
-RETENTION_SECONDS = 12 * 3600
-MAX_BODY_BYTES = 4096
+RETENTION_SECONDS = 24 * 3600
+MAX_BODY_BYTES = 32768
 MAX_TOPICS = 30
 MAX_POSTS_PER_TOPIC_DAY = 5000  # Protects Starter Tier free write quota from a runaway client.
 SOCKET_TIMEOUT = 30
@@ -143,7 +143,7 @@ class MemoryStore(Store):
 
 
 class FirestoreStore(Store):
-    """Firestore Enterprise store: primary-key __name__ range scans + bounded 12h expiry cleanup."""
+    """Firestore Enterprise store: primary-key __name__ range scans + bounded 24h expiry cleanup."""
 
     HASH_TTL = 30  # Seconds. Deleting relay/config (the README's reset) takes effect within this, without a redeploy.
     CLEANUP_INTERVAL = 3600  # Starter Tier has no free Managed TTL, so each active topic sweeps expired docs hourly.

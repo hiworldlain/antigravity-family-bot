@@ -2,7 +2,7 @@ rules_version = '2';
 
 // Assumed Data Model:
 // - Collection relay (ID: config) -> fields: token_sha256: string (required, size == 64), claimed_at: int (required)
-// - Collection topics/{topic}/messages/{messageId} -> fields: id: string (required, immutable, size <= 64), topic: string (required, immutable, size <= 64), time: int (required, immutable), message: string (required, immutable, size <= 4096), expire_at: timestamp (required, immutable)
+// - Collection topics/{topic}/messages/{messageId} -> fields: id: string (required, immutable, size <= 64), topic: string (required, immutable, size <= 64), time: int (required, immutable), message: string (required, immutable, size <= 32768), expire_at: timestamp (required, immutable)
 // Access Matrix:
 // - {document=**} -> server only (Cloud Run Admin SDK; all direct client SDK requests denied)
 

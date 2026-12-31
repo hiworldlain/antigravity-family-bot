@@ -719,13 +719,13 @@ class FamilyLimitTest(unittest.TestCase):
         self.say(1, "/usage")
         self.assertIn("Gemini: 0.2 of 2 Pros used (10%), 1.8 Pros left (90%)", self.answers(1)[0][1])
 
-        # A counter can report slightly late (within the 1-hour lock window) and refine the unsettled drop.
+        # A counter can report slightly late (within the 20-minute lock window) and refine the unsettled drop.
         self.later(5000)  # Sam's work before is too long ago to explain the next drop.
         self.check()
         self.settle(0.48, 1)
         self.assertEqual(percent(), 10)
-        self.later(1200)
-        self.use(1, 1, minutes_ago=37)
+        self.later(120)
+        self.use(1, 1, minutes_ago=18)
         self.check()
         self.assertEqual(percent(), 20)
         self.answers(0)
@@ -736,14 +736,14 @@ class FamilyLimitTest(unittest.TestCase):
                 person["requests"] = [request[:4] for request in person["requests"]]
         self.state(older)
         self.add("Kim", 2, 2)
-        self.use(2, 2, minutes_ago=37)
+        self.use(2, 2, minutes_ago=18)
         self.check()
         self.assertEqual(percent(), 13)
         self.web.sent.clear()
 
         # A report counts once, also if the counter sends it again. Someone who is taken out still pays for their use.
-        self.report(2, [37, "gemini-4-pro", 1, 1000000, 0, 0, "abcd"])
-        self.report(2, [38, "gemini-4-pro", 1, 1000000, 0, 0, "abcd"])
+        self.report(2, [18, "gemini-4-pro", 1, 1000000, 0, 0, "abcd"])
+        self.report(2, [19, "gemini-4-pro", 1, 1000000, 0, 0, "abcd"])
         self.check()
         self.assertEqual(percent(), 12)
         self.say(OWNER, "/remove Kim")
@@ -753,8 +753,8 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertEqual(percent(), 12)
 
         # Unmatched use waits during settling; small Google wobbles are ignored, rebates trim unfinalized drops,
-        # and after 1 hour the remainder waits for late reports.
-        self.later(2000)
+        # and after 20 minutes the remainder waits for late reports.
+        self.later(3600)
         self.check()
         self.settle(0.45, 1)
         self.say(OWNER, "/usage")
@@ -764,17 +764,17 @@ class FamilyLimitTest(unittest.TestCase):
         for jump, readings in ((0.44, 4), (0.45, 1), (0.44, 3), (0.45, 5)):
             self.use(1, 1)
             self.check(jump, 1, times=readings)
-            self.later(180)
+            self.later(50)
         self.assertEqual(percent(), 12)
 
         # What Google gives back before lock-in comes off the newest unfinalized drop.
         self.check(0.47, 1)
-        self.later(3000)
+        self.later(200)
         self.check()
         self.assertEqual(percent(), 12)
         self.say(OWNER, "/usage")
         owner_view = self.answers(1)[0][1]
-        self.assertIn("\n- Waits up to 3 hours for late reports, then is shared out: 0.2 Pros\n", owner_view)
+        self.assertIn("\n- Waits up to 1 hour for late reports, then is shared out: 0.2 Pros\n", owner_view)
         self.assertIn("\n- Used before I started counting: 10 Pros\n", owner_view)
         self.use(1, 4)
         self.settle(0.43, 1)
@@ -1643,19 +1643,19 @@ class FamilyLimitTest(unittest.TestCase):
         self.assertIn("- New, waits for the counters: 0.4 Pros", owner_early)
         self.assertNotIn("late reports", owner_early)
 
-        # After 2 hours with no other counter reporting, the unexplained 0.4 Pros still waits for late reports, and
+        # After ~30 minutes with no other counter reporting, the unexplained 0.4 Pros still waits for late reports, and
         # learned costs are NOT poisoned by the anomalous drop.
-        self.later(6250)
+        self.later(1000)
         self.check()
         self.say(OWNER, "/usage")
         owner_late = self.answers(1)[0][1]
         self.assertIn("- Lin: 0 of 2 Pros (1%)\n", owner_late)
-        self.assertIn("- Waits up to 3 hours for late reports, then is shared out: 0.4 Pros", owner_late)
+        self.assertIn("- Waits up to 1 hour for late reports, then is shared out: 0.4 Pros", owner_late)
         self.assertIn("- Used before I started counting: 10 Pros", owner_late)
         self.assertNotIn("gemini-4-pro", self.saved().get("costs", {}).get("Gemini", {}))
 
-        # After 3 hours it goes to Lin, the only one who worked around that time. Only the owner sees that it is an estimate.
-        self.later(3700)
+        # After 1 hour it goes to Lin, the only one who worked around that time. Only the owner sees that it is an estimate.
+        self.later(2000)
         self.check()
         self.web.sent.clear()
         self.say(OWNER, "/usage")
@@ -1687,13 +1687,13 @@ class FamilyLimitTest(unittest.TestCase):
         self.check()
         self.report(1, [0, "gemini-4-pro", 3, 24000, 0, 1000, "chat2"])
         self.settle(0.45, 1)
-        self.later(6250)
+        self.later(1000)
         self.check()
         self.web.sent.clear()
         self.say(1, "/usage")
         self.assertIn("Gemini: 0.6 of 2 Pros used (30%), 1.4 Pros left (70%)", self.answers(1)[0][1])
         self.say(OWNER, "/usage")
-        self.assertIn("- Waits up to 3 hours for late reports, then is shared out: 0.4 Pros", self.answers(1)[0][1])
+        self.assertIn("- Waits up to 1 hour for late reports, then is shared out: 0.4 Pros", self.answers(1)[0][1])
 
         # 4. A chat from 2 hours ago is NOT swept in by a small uncounted drop, however large that chat was.
         self.later(4000)
@@ -1703,7 +1703,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.check()  # Bot is running and sees 0.45 unchanged 2h later, right before the uncounted drop.
         before = self.saved()["people"][self.code(1)]["used"]["Gemini"]
         self.settle(0.44, 1)
-        self.later(6250)
+        self.later(1000)
         self.check()
         self.assertAlmostEqual(self.saved()["people"][self.code(1)]["used"]["Gemini"], before, places=9)
         self.assertAlmostEqual(self.held(), 0.01, places=9)
@@ -2540,7 +2540,7 @@ class FamilyLimitTest(unittest.TestCase):
 
     @classmethod
     def encode_gen_metadata(cls, model="", inp=0, out=0, cache_read=0, cache_write=0, thinking=0,
-                            ts_sec=None, steps=(), gen_id="", display_model=""):
+                            thought=0, ts_sec=None, steps=(), gen_id="", display_model=""):
         usage = b""
         if inp:
             usage += cls._pb_field_varint(2, inp)
@@ -2552,6 +2552,8 @@ class FamilyLimitTest(unittest.TestCase):
             usage += cls._pb_field_varint(5, cache_read)
         if thinking:
             usage += cls._pb_field_varint(9, thinking)
+        if thought:
+            usage += cls._pb_field_varint(10, thought)
         chat = b""
         if usage:
             chat += cls._pb_field_bytes(4, usage)
@@ -2581,15 +2583,15 @@ class FamilyLimitTest(unittest.TestCase):
         self.settle(0.90, 1)
         self.later(4000)
         self.check()
-        self.settle(0.86, 1)  # 0.04 (0.8 Pros) with no reports -> held after 1 hour.
-        self.later(4000)
+        self.settle(0.86, 1)  # 0.04 (0.8 Pros) with no reports -> held after 20 minutes.
+        self.later(1000)
         self.check()
         self.web.sent.clear()
         self.say(OWNER, "/usage")
         before = self.answers(1)[0][1]
         self.assertIn("- Sam: 1.2 of 5 Pros (24%)", before)
         self.assertIn("- Kim: 0.8 of 5 Pros (16%)", before)
-        self.assertIn("- Waits up to 3 hours for late reports, then is shared out: 0.8 Pros", before)
+        self.assertIn("- Waits up to 1 hour for late reports, then is shared out: 0.8 Pros", before)
 
         # Official mid-week surprise reset gift: quota refills to 100% with the SAME reset_time.
         self.check(1.0, 1.0)
@@ -2771,24 +2773,24 @@ class FamilyLimitTest(unittest.TestCase):
             self.say(OWNER, "/usage")
             return self.answers(1)[0][1]
 
-        # 1. An uncounted drop of 0.8 Pros (0.04) waits for late reports after 1 hour, and goes to the owner after 3 hours.
+        # 1. An uncounted drop of 0.8 Pros (0.04) waits for late reports after 20 minutes, and goes to the owner after 1 hour.
         self.settle(0.96, 1.0)
-        self.later(3000)
+        self.later(1000)
         self.check()
         held = owner_view()
         self.assertIn("- Olga: 0 of 5 Pros (0%), no counter yet\n", held)
-        self.assertIn("- Waits up to 3 hours for late reports, then is shared out: 0.8 Pros", held)
+        self.assertIn("- Waits up to 1 hour for late reports, then is shared out: 0.8 Pros", held)
         self.assertNotIn("Recent Gemini drops (audit):", held, "Telegram /usage stays concise")
         usage_md = (self.home / "family-usage.md").read_text(encoding="utf-8")
         self.assertIn("Recent Gemini drops (audit):", usage_md)
         self.assertIn("[held:no_reports] -> held 0.8", usage_md)
-        self.later(7000)
+        self.later(2000)
         self.check()
         self.assertIn("- Olga: 0.8 of 5 Pros (16%), 0.8 estimated, no counter yet\n", owner_view())
         self.assertIn("[locked:forced] -> Olga 0.8", (self.home / "family-usage.md").read_text(encoding="utf-8"))
 
         # 8 hours after the drop, 3 people send late reports whose timestamps fall in that drop's window. Nothing changes.
-        self.later(5 * 3600)
+        self.later(7 * 3600)
         for chat, req_id in ((1, "l1"), (2, "l2"), (3, "l3")):
             self.report(chat, [8 * 60, "gemini-4-pro", 3, 500000, 0, 0, req_id])
         self.check()
@@ -2802,25 +2804,25 @@ class FamilyLimitTest(unittest.TestCase):
         self.later(90 * 60)
         self.check()  # Refresh quota["at"] right before the uncounted 1% drop.
         self.settle(0.95, 1.0)
-        self.later(3000)
+        self.later(1000)
         self.check()
         no_round = owner_view()
         self.assertIn("- Sam: 0 of 5 Pros (0%)", no_round)
-        self.assertIn("- Waits up to 3 hours for late reports, then is shared out: 0.2 Pros", no_round)
+        self.assertIn("- Waits up to 1 hour for late reports, then is shared out: 0.2 Pros", no_round)
 
         # 3. Wide-gap bot outage (> 30 min): Sam made one tiny chat during a 2h outage with a 0.06 (1.2 Pros) drop.
         # That chat explains at most its plausible cost (~0.04 Pros), and the rest waits with reason=wide_gap.
         self.later(7200)  # Bot offline for 2 hours without intermediate check().
         self.report(1, [30, "gemini-4-pro", 1, 5000, 0, 0, "tiny_gap"])
         self.settle(0.89, 1.0)
-        self.later(3000)
+        self.later(1000)
         self.check()
         gap_view = owner_view()
         # The 0.2 Pros from before are Sam's now: only Sam worked in the 6 hours before that drop.
         self.assertIn("- Sam: 0.2 of 5 Pros (4%), 0.2 estimated", gap_view)
-        self.assertIn("- Waits up to 3 hours for late reports, then is shared out: 1.2 Pros", gap_view)
+        self.assertIn("- Waits up to 1 hour for late reports, then is shared out: 1.2 Pros", gap_view)
         self.assertIn("[locked:wide_gap]", (self.home / "family-usage.md").read_text(encoding="utf-8"))
-        self.later(7000)
+        self.later(2000)
         self.check()
         self.assertIn("- Sam: 1.4 of 5 Pros (28%), 1.4 estimated", owner_view())
 
@@ -2829,7 +2831,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.add("Sam", 5, 1)
         self.report(1, [-3, "gemini-4-pro", 1, 5000, 0, 0, "d1"], [25, "gemini-4-pro", 1, 5000, 0, 0, "d2"], system="Mac", version=5, state="ok")
         self.settle(0.95, 1.0)
-        self.later(3000)
+        self.later(1000)
         self.check()
         code = self.code(1)
         out = self.run_python("tools/diagnose_bot.py").stdout
@@ -2871,7 +2873,7 @@ class FamilyLimitTest(unittest.TestCase):
         self.check()
         self.report(1, [0, "claude-opus-5-5-high", 1, 2200, 0, 300, "op_tiny"])
         self.settle(1.0, 0.92)
-        self.later(3000)
+        self.later(1000)
         self.check()
         use_tiny = self.saved()
         self.assertGreater(self.held("Claude and GPT"), 0.03)
@@ -4568,6 +4570,264 @@ print("BOT_AUDIT_OK")
 """
         res_b = self.run_python("-c", bot_audit_script)
         self.assertIn("BOT_AUDIT_OK", res_b.stdout, res_b.stderr)
+
+    def test_pre_summary_split_preserves_owner_and_pros(self):
+        # 1. Owner in plan: pre-summary split([], use, plan) must charge unworked forced drops to owner.
+        self.start_bot()
+        self.add_owner("Olga", 2)
+        self.add("Sam", 6, 1)
+        self.add("Kim", 2, 2)
+
+        self.settle(0.96, 1.0)
+        self.later(3700)
+        self.end_week(-1800)  # Inside the 1-hour pre-reset summary window; triggers week_news() right after split([], use, plan).
+        self.web.sent.clear()
+        self.check(times=1)
+        summaries = [text for chat, text in self.web.sent if chat == OWNER and text.startswith("Weekly check for Gemini")]
+        self.assertEqual(len(summaries), 1, self.web.sent)
+        self.assertIn("Olga: 40% of 2 Pros used, 0.8 estimated", summaries[0])
+        self.assertIn("Sam: 0% of 6 Pros used", summaries[0])
+        self.assertIn("Kim: 0% of 2 Pros used", summaries[0])
+        self.assertNotRegex(summaries[0], "Unknown|late reports")
+
+        # 2. Owner removed, unequal Pros (6:2) with removed Olga still present in use["people"]:
+        # pre-summary split([], use, plan) must split 3:1 by active Pros (Sam 0.6 / Kim 0.2), never equal or to Olga.
+        self.say(OWNER, "/remove Olga")
+        self.end_week(60)
+        self.check(1.0, 1.0)
+        self.settle(0.96, 1.0)
+        self.later(3700)
+        self.end_week(-1800)
+        self.web.sent.clear()
+        self.check(times=1)
+        summaries2 = [text for chat, text in self.web.sent if chat == OWNER and text.startswith("Weekly check for Gemini")]
+        self.assertEqual(len(summaries2), 1, self.web.sent)
+        self.assertIn("Sam: 10% of 6 Pros used, 0.6 estimated", summaries2[0])
+        self.assertIn("Kim: 10% of 2 Pros used, 0.2 estimated", summaries2[0])
+        self.assertNotIn("Olga:", summaries2[0])
+        self.assertNotRegex(summaries2[0], "Unknown|late reports")
+
+        # 3. apply_fetched() uses 24h retention on own relay and 12h retention on public ntfy.sh for use["deaf"].
+        retention_script = """
+import os
+import family_limit as fl
+
+os.environ.pop("FAMILY_LIMIT_RELAY", None)
+now = 1_770_000_000.0
+fetched = {"main": ([], []), "old": (None, [])}
+own_bot = {"relay": {"url": "https://own.example", "token": "tok"}, "people": {}, "since": 0}
+ntfy_bot = {"people": {}, "since": 0}
+
+use_own_14h = {"heard": now - 14 * 3600}
+fl.apply_fetched(own_bot, use_own_14h, fetched, now)
+assert "deaf" not in use_own_14h, use_own_14h
+
+use_own_25h = {"heard": now - 25 * 3600}
+fl.apply_fetched(own_bot, use_own_25h, fetched, now)
+assert use_own_25h["deaf"] == now - fl.DAY, use_own_25h
+
+use_ntfy_14h = {"heard": now - 14 * 3600}
+fl.apply_fetched(ntfy_bot, use_ntfy_14h, fetched, now)
+assert use_ntfy_14h["deaf"] == now - fl.DAY / 2, use_ntfy_14h
+print("RETENTION_OK")
+"""
+        res = self.run_python("-c", retention_script)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("RETENTION_OK", res.stdout)
+
+    def test_own_relay_counter_fast_schedule_drain_and_413_fallback(self):
+        # Bootstrap self-hosted own_relay and issue Sam's own-relay counter.
+        own_env = self.own_env()
+        self.assertEqual(self.run_python("family_limit.py", "setup",
+                                         typed=f"7:new\n{self.own_relay_url}\n", env=own_env).returncode, 0)
+        self.serve_bot(own_env)
+        end = time.time() + 10
+        while (not (self.folder / "use.json").exists() or not self.saved().get("quotas")) and time.time() < end:
+            time.sleep(0.02)
+        self.add("Sam", 2, 1)
+        sam_code = self.code(1)
+        self.assertIn(f'"base": "{self.own_relay_url}"', self.web.files[1])
+        node_bin = shutil.which("node")
+
+        # 1. Own-relay counter registers a 2-minute OS schedule (StartInterval=120 on macOS, PT2M / %2 on Windows).
+        mac_home = self.home / "mac_own_2m"
+        mac_bin = mac_home / "bin"
+        mac_bin.mkdir(parents=True)
+        self.write_script(mac_bin, "launchctl", 'echo "$@" >> "$HOME/lc.log"\nexit 0')
+        mac_dl = mac_home / "family-counter.js"
+        mac_dl.write_text(self.web.files[1], encoding="utf-8")
+        mac_js = ("Object.defineProperty(process, 'platform', { value: 'darwin' });"
+                  "process.getuid = process.getuid || (() => 501);"
+                  "process.argv = [process.execPath, process.env.SCRIPT_FILE, ''];"
+                  "require(process.env.SCRIPT_FILE);")
+        res_mac = subprocess.run(
+            [node_bin, "-e", mac_js],
+            env={**self.host_env(mac_home), "PATH": self.sys_path(mac_bin), "SCRIPT_FILE": str(mac_dl)},
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(res_mac.returncode, 0, res_mac.stderr)
+        plist = plistlib.loads((mac_home / "Library/LaunchAgents/family-counter.plist").read_bytes())
+        self.assertEqual(plist["StartInterval"], 120)
+        self.assertTrue(plist.get("AbandonProcessGroup"))
+
+        win_home = self.home / "win_own_2m"
+        win_bin = win_home / "bin"
+        win_bin.mkdir(parents=True)
+        self.write_script(win_bin, "schtasks", 'echo "$@" >> "$HOME/schtasks.log"\nexit 0')
+        win_dl = win_home / "family-counter.js"
+        win_dl.write_text(self.web.files[1], encoding="utf-8")
+        win_js = ("Object.defineProperty(process, 'platform', { value: 'win32' });"
+                  "process.argv = [process.execPath, process.env.SCRIPT_FILE, ''];"
+                  "require(process.env.SCRIPT_FILE);")
+        res_win = subprocess.run(
+            [node_bin, "-e", win_js],
+            env={**self.host_env(win_home), "PATH": self.sys_path(win_bin), "SCRIPT_FILE": str(win_dl)},
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(res_win.returncode, 0, res_win.stderr)
+        cid = (win_home / ".family-counter/computer").read_text(encoding="utf-8").strip()
+        xml = (win_home / ".family-counter/task.xml").read_bytes().decode("utf-16")
+        self.assertIn("<Interval>PT2M</Interval>", xml)
+        self.assertIn(f"<StartBoundary>2026-01-01T00:{int(cid, 16) % 2:02d}:00</StartBoundary>", xml)
+
+        # 2. Single-POST 200-row / 28KB batching: 150 rows (> 4096 bytes) ship in 1 POST on own relay.
+        home = self.computer("sam_own_fast", since=True, FAMILY_COUNTER_BATCH_MS="15000", FAMILY_COUNTER_FLUSH_MS="50")
+        fc = home / ".family-counter"
+        now_min = time.time() / 60.0
+        before = len(self.own_poll(sam_code))
+        batch_rows = [
+            json.dumps([round(now_min - i * 0.01, 2), "gemini-4-pro-long-model-name-for-batch-test",
+                        1, 123456 + i, 7890, 4321, f"b{i:04d}"])
+            for i in range(150)
+        ]
+        (fc / "sending.txt").write_text("\n".join(batch_rows) + "\n", encoding="utf-8")
+        self.node(self.installed, "flush")
+        new_msgs = self.own_poll(sam_code)[before:]
+        self.assertEqual(len(new_msgs), 1, f"expected 1 large POST for 150 rows, got {len(new_msgs)}")
+        body_bytes = len(new_msgs[0]["message"].encode("utf-8"))
+        self.assertGreater(body_bytes, 4096)
+        self.assertLessEqual(body_bytes, 28000)
+        self.assertEqual(len(json.loads(new_msgs[0]["message"])["use"]), 150)
+        self.assertEqual((fc / "sending.txt").read_text(encoding="utf-8"), "")
+
+        # 3. Zero-sleep multi-chunk drain: 420 rows split into 200 + 200 + 20 and drain < 3.5s despite BATCH_MS=15000.
+        before = len(self.own_poll(sam_code))
+        drain_rows = [
+            json.dumps([round(now_min - i * 0.01, 2), "gemini-4-pro-drain-model-name-test",
+                        1, 100000 + i, 5000, 2000, f"d{i:04d}"])
+            for i in range(420)
+        ]
+        (fc / "sending.txt").write_text("\n".join(drain_rows) + "\n", encoding="utf-8")
+        t0 = time.monotonic()
+        self.node(self.installed, "flush")
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 3.5, f"multi-chunk backlog drain slept between chunks (took {elapsed:.2f}s)")
+        drain_msgs = self.own_poll(sam_code)[before:]
+        self.assertEqual([len(json.loads(m["message"])["use"]) for m in drain_msgs], [200, 200, 20])
+        self.assertTrue(all(len(m["message"].encode("utf-8")) <= 28000 for m in drain_msgs))
+        got_ids = [row[6] for m in drain_msgs for row in json.loads(m["message"])["use"]]
+        self.assertEqual(len(got_ids), 420)
+        self.assertEqual(set(got_ids), {f"d{i:04d}" for i in range(420)})
+        self.assertEqual((fc / "sending.txt").read_text(encoding="utf-8"), "")
+
+        # 4. HTTP 413 fallback against a pre-upgrade 4KB relay drops back to 40 rows / 3600B with zero lost rows.
+        class Legacy4KHandler(relay_main.RelayHandler):
+            def _read_body(self):
+                size = self.headers.get("Content-Length")
+                if size and size.isascii() and size.isdecimal() and int(size) > 4096:
+                    expected = int(size)
+                    if expected <= 65536:
+                        self.rfile.read(expected)
+                    self.server.rejected_413.append(expected)
+                    return self._json(413, {"error": "payload_too_large"})
+                return super()._read_body()
+
+        class Legacy4KServer(relay_main.RelayHTTPServer):
+            def __init__(self, address, store):
+                ThreadingHTTPServer.__init__(self, address, Legacy4KHandler)
+                self.store = store
+                self.claim_secret = ""
+                self.require_claim_secret = False
+                self.socket_timeout = relay_main.SOCKET_TIMEOUT
+                self.rejected_413 = []
+
+        legacy_token = "legacy-4k-token-123456"
+        legacy_store = relay_main.MemoryStore()
+        legacy_store.claim(relay_main.sha256_hex(legacy_token))
+        legacy_server = Legacy4KServer(("127.0.0.1", 0), legacy_store)
+        legacy_url = serve(self, legacy_server)
+
+        legacy_home = self.home / "sam_legacy_4k"
+        legacy_fc = legacy_home / ".family-counter"
+        legacy_fc.mkdir(parents=True)
+        legacy_script = re.sub(
+            r"const RELAY = .*?;",
+            lambda _: f'const RELAY = {json.dumps({"base": legacy_url, "token": legacy_token})};',
+            self.web.files[1],
+            count=1,
+        )
+        legacy_js = legacy_fc / "family-counter.js"
+        legacy_js.write_text(legacy_script, encoding="utf-8")
+        legacy_rows = [
+            json.dumps([round(now_min - i * 0.01, 2), "gemini-4-pro-legacy-4k-fallback-model-name",
+                        1, 123456 + i, 7890, 4321, f"f{i:04d}"])
+            for i in range(95)
+        ]
+        (legacy_fc / "sending.txt").write_text("\n".join(legacy_rows) + "\n", encoding="utf-8")
+        legacy_env = {**self.host_env(legacy_home), "PATH": self.sys_path(home / "bin"),
+                      "FAMILY_COUNTER_BATCH_MS": "15000", "FAMILY_COUNTER_FLUSH_MS": "50"}
+        t0 = time.monotonic()
+        res_413 = subprocess.run([f"{home}/bin/node", str(legacy_js), "flush"], env=legacy_env,
+                                 capture_output=True, text=True, timeout=15)
+        elapsed_413 = time.monotonic() - t0
+        self.assertEqual(res_413.returncode, 0, res_413.stderr)
+        self.assertLess(elapsed_413, 3.5, f"413 fallback drain took too long ({elapsed_413:.2f}s)")
+        self.assertGreaterEqual(len(legacy_server.rejected_413), 1)
+        legacy_msgs = self.own_poll(sam_code, url=legacy_url, token=legacy_token)
+        self.assertGreaterEqual(len(legacy_msgs), 3)
+        self.assertTrue(all(len(m["message"].encode("utf-8")) <= 4096 for m in legacy_msgs))
+        self.assertTrue(all(len(json.loads(m["message"])["use"]) <= 40 for m in legacy_msgs))
+        fallback_ids = [row[6] for m in legacy_msgs for row in json.loads(m["message"])["use"]]
+        self.assertEqual(len(fallback_ids), 95)
+        self.assertEqual(set(fallback_ids), {f"f{i:04d}" for i in range(95)})
+        self.assertEqual((legacy_fc / "sending.txt").read_text(encoding="utf-8"), "")
+
+        # 5. decodeGenMetadata() field-9 + field-10 fallback (with field-3 precedence) & OWN_ACTIVE_GRACE_MS=20000.
+        now_sec = int(time.time())
+        (fc / "since").write_text(str((now_sec - 120) * 1000), encoding="utf-8")
+        product = home / ".gemini/antigravity"
+        self.write_gen_db(product, "think-fallback", [
+            (0, self.encode_gen_metadata(model="gemini-4-neon", inp=12000, out=0, thinking=300, thought=1700,
+                                         ts_sec=now_sec - 45, steps=(1,))),
+            (1, self.encode_gen_metadata(model="gemini-4-carbon", inp=5000, out=0, thinking=0, thought=850,
+                                         ts_sec=now_sec - 44, steps=(2,))),
+            (2, self.encode_gen_metadata(model="gemini-4-pro", inp=9000, out=2000, thinking=300, thought=1700,
+                                         ts_sec=now_sec - 43, steps=(3,))),
+        ])
+        before = len(self.own_poll(sam_code))
+        self.node(self.installed, "check")
+        meta_rows = sorted(row[1:6] for m in self.own_poll(sam_code)[before:] for row in json.loads(m["message"])["use"])
+        self.assertEqual(meta_rows, [
+            ["gemini-4-carbon", 1, 5000, 0, 850],
+            ["gemini-4-neon", 1, 12000, 0, 2000],
+            ["gemini-4-pro", 1, 9000, 0, 2000],
+        ])
+
+        # Active chat with unset FAMILY_COUNTER_ACTIVE_GRACE_MS uses OWN_ACTIVE_GRACE_MS (20s, not legacy 60s):
+        # 35s-old step is harvested while 3s-old step is deferred.
+        now_sec = int(time.time())
+        self.write_gen_db(product, "active-grace", [
+            (0, self.encode_gen_metadata(model="gemini-4-pro", inp=4000, out=500, ts_sec=now_sec - 35, steps=(1,))),
+            (1, self.encode_gen_metadata(model="gemini-4-pro", inp=8000, out=900, ts_sec=now_sec - 3, steps=(2,))),
+        ])
+        grace_env = {k: v for k, v in self.sam_env.items() if k not in ("FAMILY_COUNTER_ACTIVE_GRACE_MS", "FAMILY_COUNTER_IDLE_MS")}
+        grace_env.update({"FAMILY_COUNTER_IDLE_MS": "120000", "FAMILY_COUNTER_BATCH_MS": "30", "FAMILY_COUNTER_FLUSH_MS": "30"})
+        before = len(self.own_poll(sam_code))
+        res_grace = subprocess.run([f"{self.sam}/bin/node", str(self.installed), "check"], env=grace_env,
+                                   capture_output=True, text=True, timeout=15)
+        self.assertEqual(res_grace.returncode, 0, res_grace.stderr)
+        grace_rows = [row[1:6] for m in self.own_poll(sam_code)[before:] for row in json.loads(m["message"])["use"]]
+        self.assertEqual(grace_rows, [["gemini-4-pro", 1, 4000, 0, 500]])
 
 
 if __name__ == "__main__":

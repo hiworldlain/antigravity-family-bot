@@ -81,7 +81,7 @@ class SharesTest(unittest.TestCase):
         self.now += 5 * MINUTE
         self.work("sam", 0, 1_000_000)  # A clock that is ahead, or a time from a file: 5 minutes after the drop.
         self.read(0.96)
-        self.watch(0.96, 70)
+        self.watch(0.96, 25)
         self.assertAlmostEqual(self.used("sam"), 0.04, places=9)
         self.assertEqual((self.forced("sam"), self.reasons()), (0.0, ["locked:matched"]))
 
@@ -94,7 +94,7 @@ class SharesTest(unittest.TestCase):
             self.watch(0.99, 5)
             self.work("kim", 0, 10_000)
         self.watch(0.97, 1)
-        self.watch(0.97, 70)
+        self.watch(0.97, 25)
         # The 3 requests in the last 10 minutes alone could explain at most 0.012 of it. Both drops are split 100 to 80.
         self.assertAlmostEqual(self.used("sam"), 0.03 * 100 / 180, places=9)
         self.assertAlmostEqual(self.used("kim"), 0.03 * 80 / 180, places=9)
@@ -105,7 +105,7 @@ class SharesTest(unittest.TestCase):
         self.now += 3 * HOUR  # The bot was off. Sam worked in the first half hour of that.
         self.work("sam", 160, 1_000_000)
         self.read(0.95)
-        self.watch(0.95, 70)
+        self.watch(0.95, 25)
         self.assertAlmostEqual(self.used("sam"), 0.05, places=9)
         self.assertEqual(self.forced("sam"), 0.0)
 
@@ -116,27 +116,27 @@ class SharesTest(unittest.TestCase):
         self.watch(1.0, 90)
         self.work("kim", 0, 5_000)  # Explains at most 0.002.
         self.watch(0.96, 1)
-        self.watch(0.96, 70)
+        self.watch(0.96, 25)
         self.assertAlmostEqual(self.used("kim"), 0.002, places=9)
         self.assertAlmostEqual(fl.held_part(self.quota), 0.038, places=9)
         self.assertEqual(self.reasons(), ["locked:capped_anomaly"])
-        self.watch(0.96, 49)
-        self.work("sam", 120, 1_000_000)
+        self.watch(0.96, 14)
+        self.work("sam", 40, 1_000_000)
         self.watch(0.96, 1)
         self.assertAlmostEqual(self.used("sam"), 0.038, places=9)
         self.assertAlmostEqual(self.used("kim"), 0.002, places=9)
         self.assertEqual((self.forced("sam"), self.final["pending"]), (0.0, []))
         self.assertEqual(self.reasons()[-1], "locked:repaid")
         self.assertEqual(self.use["costs"]["Gemini"], {}, "a late report teaches no cost")
-        self.watch(0.96, 120)  # What is repaid stays, also after the deadline.
+        self.watch(0.96, 60)  # What is repaid stays, also after the deadline.
         self.assertAlmostEqual(self.used("sam"), 0.038, places=9)
 
     def test_small_late_report_repays_only_what_it_can_cost(self):
         self.read(1.0)
         self.watch(1.0, 90)
         self.watch(0.96, 1)
-        self.watch(0.96, 90)
-        self.work("sam", 91, 10_000)  # At most 0.004.
+        self.watch(0.96, 30)
+        self.work("sam", 31, 10_000)  # At most 0.004.
         self.watch(0.96, 1)
         self.assertAlmostEqual(self.used("sam"), 0.004, places=9)
         self.assertAlmostEqual(fl.held_part(self.quota), 0.036, places=9)
@@ -149,7 +149,7 @@ class SharesTest(unittest.TestCase):
         self.work("kim", 0, 1_000)
         self.watch(1.0, 120)  # Too long ago to explain the drop itself.
         self.watch(0.96, 1)
-        self.watch(0.96, 179)
+        self.watch(0.96, 59)
         self.assertAlmostEqual(fl.held_part(self.quota), 0.04, places=9)
         self.watch(0.96, 1)
         self.assertAlmostEqual(self.used("sam"), 0.03, places=9)
@@ -166,7 +166,7 @@ class SharesTest(unittest.TestCase):
         self.work("sam", 0, 1_000_000)
         self.watch(1.0, 7 * 60)  # Sam's work is more than 6 hours before the drop.
         self.watch(0.96, 1)
-        self.watch(0.96, 180)
+        self.watch(0.96, 60)
         self.assertAlmostEqual(self.used("olga"), 0.04, places=9)
         self.assertEqual((self.used("sam"), self.quota["unknown"]), (0.0, 0.0))
 
@@ -174,7 +174,7 @@ class SharesTest(unittest.TestCase):
         self.plan = {"owner": None, "pros": {"sam": 3, "kim": 1}}
         self.read(1.0)
         self.watch(0.96, 1)
-        self.watch(0.96, 180)
+        self.watch(0.96, 60)
         self.assertAlmostEqual(self.used("sam"), 0.03, places=9)
         self.assertAlmostEqual(self.used("kim"), 0.01, places=9)
 
@@ -182,7 +182,7 @@ class SharesTest(unittest.TestCase):
         self.plan = {"owner": None, "pros": {}}
         self.read(1.0)
         self.watch(0.96, 1)
-        self.watch(0.96, 180)
+        self.watch(0.96, 60)
         self.assertAlmostEqual(self.quota["unknown"], 0.04, places=9)
         self.assertIn("- Unknown, used while nobody was in the plan: 0.8 Pros", fl.who_used_what(self.use, {})[0])
         self.plan = {"owner": None, "pros": {"sam": 3}}  # Someone who joins later doesn't pay for that.
@@ -196,7 +196,7 @@ class SharesTest(unittest.TestCase):
         self.use["deaf"] = self.now - fl.DAY / 2
         self.work("kim", 30, 1_000)
         self.read(0.9)
-        self.watch(0.9, 59)
+        self.watch(0.9, 19)
         self.assertEqual(self.final["pending"], [])
         self.watch(0.9, 1)
         self.assertEqual(self.reasons(), ["locked:relay_gap"])
@@ -216,8 +216,8 @@ class SharesTest(unittest.TestCase):
                     self.work("kim", 60, 1_000_000)  # Long after the drop, while the bot was off.
                 self.read(0.96)
             return round(self.used("sam"), 9), round(self.used("kim"), 9)
-        self.assertEqual(after(70, 600), (0.04, 0.0))
-        self.assertEqual(after(70, 111, 600), (0.04, 0.0))
+        self.assertEqual(after(25, 600), (0.04, 0.0))
+        self.assertEqual(after(25, 36, 600), (0.04, 0.0))
 
     def test_requests_are_never_charged_twice(self):
         self.read(1.0)
@@ -225,22 +225,111 @@ class SharesTest(unittest.TestCase):
         self.work("sam", 0, 20_000, "one")
         for left in (0.99, 0.97, 0.96):  # Three drops, late reports and the end of the wait all meet the same requests.
             self.watch(left, 5)
-        self.watch(0.96, 80)
-        self.work("kim", 85, 10_000, "two")
-        self.watch(0.96, 180)
+        self.watch(0.96, 25)
+        self.work("kim", 30, 10_000, "two")
+        self.watch(0.96, 60)
         self.assertEqual(self.final["pending"], [])
         self.assertAlmostEqual(self.used("sam") + self.used("kim"), 0.04, places=9)
-        self.assertAlmostEqual(self.final["taken"]["one"], self.used("sam"), places=9)
-        self.assertAlmostEqual(self.final["taken"]["two"], self.used("kim"), places=9)
+        # taken tracks exact + late-repayment charges only, never forced estimates.
+        self.assertAlmostEqual(self.final["taken"]["one"], self.used("sam") - self.forced("sam"), places=9)
+        self.assertAlmostEqual(self.final["taken"]["two"], self.used("kim") - self.forced("kim"), places=9)
+        self.assertAlmostEqual(self.final["taken"]["one"], 0.008, places=9)
+        self.assertAlmostEqual(self.final["taken"]["two"], 0.004, places=9)
 
     def test_slack_teaches_no_cost(self):
         self.read(1.0)
         self.watch(1.0, 90)
         self.work("sam", 0, 100_000)  # Plausible up to 0.02, and with the slack up to 0.04.
         self.watch(0.97, 1)
-        self.watch(0.97, 70)
+        self.watch(0.97, 25)
         self.assertAlmostEqual(self.used("sam"), 0.03, places=9)
         self.assertEqual((self.reasons(), self.use["costs"]["Gemini"]), (["locked:matched"], {}))
+
+    def test_forced_estimate_does_not_poison_taken_for_later_normal_drop(self):
+        # 10:00 unexplained drop forces onto Sam at 11:00 based on Sam's 10:49 work.
+        # At 11:10 Sam's own normal 10:50 drop must still match cleanly without taken poisoning.
+        self.read(1.0)
+        self.watch(1.0, 90)
+        self.watch(0.96, 1)
+        self.watch(0.96, 49)
+        self.work("sam", 0, 100_000, "sam_work")  # Plausible 0.02, ceiling 0.04.
+        self.watch(0.94, 1)
+        self.watch(0.94, 10)  # 60 min after D1 -> forced 0.04 to Sam; must NOT pollute taken["sam_work"].
+        self.assertAlmostEqual(self.forced("sam"), 0.04, places=9)
+        self.assertAlmostEqual(self.final.get("taken", {}).get("sam_work", 0.0), 0.0, places=9)
+        self.watch(0.94, 15)  # 25 min after D2 -> locks as exact match, teaches cost, leaves no pending.
+        self.assertAlmostEqual(self.used("sam"), 0.06, places=9)
+        self.assertAlmostEqual(self.forced("sam"), 0.04, places=9)
+        self.assertEqual(self.final["pending"], [])
+        self.assertEqual(self.reasons(), ["held:no_reports", "locked:forced", "locked:matched"])
+        self.assertAlmostEqual(self.final["taken"]["sam_work"], 0.02, places=9)
+        self.assertIn(MODEL, self.use["costs"]["Gemini"])
+
+    def test_late_report_repays_above_learned_1x_up_to_anomaly_cap(self):
+        # Learn MODEL at 1e-8/token from Kim's baseline work.
+        self.read(1.0)
+        self.watch(1.0, 90)
+        self.work("kim", 0, 2_000_000, "learn")
+        self.watch(0.98, 1)
+        self.watch(0.98, 25)
+        learned_before = list(self.use["costs"]["Gemini"][MODEL])
+        self.assertAlmostEqual(learned_before[0] / learned_before[1], 1e-8, places=10)
+
+        # Later unexplained 0.03 drop locks into pending, then Sam's late heavy report (1x=0.01, max_cost=0.08)
+        # arrives at 3x learned rate and repays the full 0.03 without mutating learned costs.
+        self.watch(0.98, 90)
+        self.watch(0.95, 1)
+        self.watch(0.95, 25)
+        self.assertAlmostEqual(fl.held_part(self.quota), 0.03, places=9)
+        self.work("sam", 26, 1_000_000, "big_proj")
+        self.watch(0.95, 1)
+        self.assertAlmostEqual(self.used("sam"), 0.03, places=9)
+        self.assertEqual((self.forced("sam"), self.final["pending"]), (0.0, []))
+        self.assertAlmostEqual(fl.held_part(self.quota), 0.0, places=9)
+        self.assertEqual(self.reasons()[-1], "locked:repaid")
+        self.assertEqual(self.use["costs"]["Gemini"][MODEL], learned_before)
+
+    def test_true_anomaly_and_wide_gap_still_cap_learned_model_at_1x(self):
+        # Case A & B: small chat + small late chat on a learned model during an uncounted drop stay capped at 1x.
+        self.read(1.0)
+        self.watch(1.0, 90)
+        self.work("olga", 0, 2_000_000, "learn_a")  # Learns 1e-8/token.
+        self.watch(0.98, 1)
+        self.watch(0.98, 25)
+        self.watch(0.98, 90)
+        self.work("sam", 0, 100_000, "tiny_sam")  # 1x = 0.001, max_cost = 0.008.
+        self.watch(0.94, 1)  # 0.04 drop >> max_cost 0.008 -> true anomaly.
+        self.watch(0.94, 25)
+        self.assertAlmostEqual(self.used("sam"), 0.001, places=9)
+        self.assertAlmostEqual(fl.held_part(self.quota), 0.039, places=9)
+        self.assertEqual(self.reasons()[-1], "locked:capped_anomaly")
+        self.watch(0.94, 5)  # Repeated settle_pending ticks never drift or overcharge bystander Sam.
+        self.assertAlmostEqual(self.used("sam"), 0.001, places=9)
+        self.work("kim", 31, 100_000, "tiny_kim")  # Late tiny chat: total_taken+part still >> sum(max_cost).
+        self.watch(0.94, 1)
+        self.assertAlmostEqual(self.used("sam"), 0.001, places=9)
+        self.assertAlmostEqual(self.used("kim"), 0.001, places=9)
+        self.assertAlmostEqual(fl.held_part(self.quota), 0.038, places=9)
+
+        # Case C: wide_gap (> 30 min bot outage) caps learned models at 1x both at lock and on late repayment.
+        self.setUp()
+        self.read(1.0)
+        self.watch(1.0, 90)
+        self.work("olga", 0, 2_000_000, "learn_c")  # Learns 1e-8/token.
+        self.watch(0.98, 1)
+        self.watch(0.98, 25)
+        self.now += 2 * HOUR
+        self.work("sam", 60, 1_000_000, "gap_sam")  # 1x = 0.01, max_cost = 0.08.
+        self.read(0.95)  # 0.03 drop <= max_cost 0.08, yet wide_gap=True forces 1x cap.
+        self.watch(0.95, 25)
+        self.assertAlmostEqual(self.used("sam"), 0.01, places=9)
+        self.assertAlmostEqual(fl.held_part(self.quota), 0.02, places=9)
+        self.assertEqual(self.reasons()[-1], "locked:wide_gap")
+        self.work("kim", 85, 1_000_000, "gap_kim")  # Late report during wide_gap is also capped at 1x.
+        self.watch(0.95, 1)
+        self.assertAlmostEqual(self.used("sam"), 0.01, places=9)
+        self.assertAlmostEqual(self.used("kim"), 0.01, places=9)
+        self.assertAlmostEqual(fl.held_part(self.quota), 0.01, places=9)
 
     # ------------------------------------------------------------------ updating the bot
 
@@ -298,7 +387,7 @@ class SharesTest(unittest.TestCase):
         self.assertAlmostEqual(self.used("kim"), 0.04, places=9)
         self.watch(0.9, 60)
         self.watch(0.89, 1)
-        self.watch(0.89, 180)
+        self.watch(0.89, 60)
         self.assertEqual((self.quota["drops"], self.quota["spans"], self.final["pending"]), ([], [], []))
 
     def test_timing_follows_the_seconds_between_checks(self):
