@@ -11,7 +11,7 @@ Claude and GPT: 0.3 of 3 Pros used (10%), 2.7 Pros left (90%), resets Thu 31 Dec
 - **Each person** gets a message when 50% and when 100% of their Pros are used, when the whole plan runs out and when it is back.
 - **At 100%,** the counter on their computers pauses Antigravity for them until the reset. Work that is already running may finish.
 - **Your family's group chat** gets a message about the whole plan only when a weekly quota runs out or resets (send `/usage` anytime to check in between).
-- **You** get all of these, and the week's total an hour before each reset: the whole plan, everyone's share and tokens, and what was used without a counter. Only you hear when someone's counter is broken.
+- **You** get all of these, and the week's total an hour before each reset: the whole plan, everyone's share and tokens, and how much of each share is an estimate. Only you hear when someone's counter is broken.
 - **Everyone** can ask the bot anything, in private or in the group, such as "how much do I have left?". Your [Hermes](https://github.com/NousResearch/hermes-agent) profile `family-agent` answers.
 
 **Who runs what:** each person uses Antigravity on their own computer with their own Google account. A small counter there reports how many tokens they use. Your Mac only runs the bot.
@@ -93,7 +93,7 @@ These work too, in private or in the group:
 
 The plan is kept in `family-plan.md` in your home folder, with one line for each person, like `- Sam: 3`. You can also change that file, or ask `family-agent` in a normal chat in the Hermes app. The bot reads it every minute. If a line has a mistake, the bot tells you and keeps the old plan.
 
-The bot also writes `family-usage.md` next to the plan file every 3 minutes, so that `family-agent` can tell you in the Hermes app what everyone has used, with the tokens of each model and a compact audit trail of recent quota drops and resets. Hermes must be allowed to read that folder.
+The bot also writes `family-usage.md` next to the plan file every minute, so that `family-agent` can tell you in the Hermes app what everyone has used, with the tokens of each model and a compact audit trail of recent quota drops and resets. Hermes must be allowed to read that folder.
 
 Then each person does this:
 
@@ -105,20 +105,36 @@ They can send the bot `/usage` to see their share, and `/counter` to get the fil
 
 Both lines were tried on real computers, a Mac and a PC with Windows.
 
-**Add yourself the same way.** You need no link if your name in the plan is your first name in Telegram. Send `/counter` to get your counter. Without a counter on your own computers, your use shows up as "Unknown".
+**Add yourself the same way.** You need no link if your name in the plan is your first name in Telegram. Send `/counter` to get your counter. Use that no counter explains is charged to you when nobody else worked around that time, so be in the plan yourself.
 
 ## How the split works
 
-Google reports how much of each weekly quota (`gemini-weekly` and `3p-weekly`) is left, but not who used it. So the counter on each computer reports which model that person used and how many tokens. Every 3 minutes, the bot reads the weekly quotas only (never the 5-hour limits) and splits each drop between the people who worked in its tight time window.
+Google reports how much of each weekly quota (`gemini-weekly` and `3p-weekly`) is left, but not who used it. So the counter on each computer reports which model that person used and how many tokens. Every minute, the bot reads the weekly quotas only (never the 5-hour limits) and splits each drop between the people who worked in its tight time window.
 
 - **Big jobs count more.** A cached input token counts as a tenth of a new one, and an output token as six, like in Google's prices for Gemini Pro.
 - **Heavy models count more.** At first, Flash, Haiku and GPT-OSS models count as a quarter of the others. When one person works with only one model, the bot learns from the real quota what that model costs, and uses that when people work at the same time. First-party Antigravity models (`auto`, `Orchestrator`, `Neon`, `Carbon`, `Hydrogen`, `Helium`, `Argon`, `Genie`) are counted under Gemini; third-party models (`Claude`, `GPT`) are counted under Claude and GPT.
 - **One Pro is always a twentieth (5%) of the weekly plan.** Google doesn't publish a number of credits for this quota, only the percent that is left, so the bot counts in Pros. Even if the bot starts mid-week, a Pro keeps its real size and usage from before the bot started is shown separately rather than shrinking anyone's Pros.
-- **Shares are ~15 minutes behind and lock permanently after 1 hour.** Google's number can wobble by 1–2% and come back, so the bot waits 15 minutes for a drop to settle and allows brief concurrent refinement before locking the drop permanently after 1 hour. Once locked (attributed or "Unknown"), a drop is never retroactively re-split by later reports.
+- **Shares are ~15 minutes behind, and what is charged locks after 1 hour.** Google's number can wobble by 1–2% and come back, so the bot waits 15 minutes for a drop to settle and allows brief concurrent refinement before it locks the drop. A later report never changes a share that is locked.
+- **Every bit of use is charged to someone.** The bot goes through these steps for each drop of the quota:
+
+  | When | What the bot does |
+  | --- | --- |
+  | 15 minutes to 1 hour after the drop | Splits it between the requests that fit in time (from 10 minutes before the last change of the quota to 10 minutes after the drop), each up to what it can plausibly cost |
+  | Until 3 hours after | What is left waits for late reports from that time, and they pay for it |
+  | At 3 hours, if someone worked | The rest is shared out by the tokens that everyone used from 6 hours before the drop until then |
+  | At 3 hours, if nobody worked | The rest goes to you, the owner. If you aren't in the plan, everyone pays by their Pros |
+
+  In your `/usage`, the last two steps are marked, like `0.8 of 5 Pros (16%), 0.4 estimated`. Others see only their total. "Unknown" is left only for use while nobody was in the plan.
 - **Clean resets on scheduled rollovers and bonus quota gifts.** When a weekly quota resets on schedule, refills back to 100% from an official bonus gift, or jumps up past recent unfinalized drops, the bot hard-clears that quota's prior shares, drops, tokens, and Unknowns and blocks pre-reset requests from bleeding into the new cycle. Any inconsistent state auto-heals on check, and the owner can run `/reset` in private if needed.
-- **Use without a counter** locks into its own "Unknown" line after 1 hour and is charged to nobody. It comes from a computer without a counter, or from Remote Agents, which run on Google's computers. If a drop is far larger than counted tokens can plausibly explain (or spans a bot outage), counted people only pay up to their expected share and the rest locks into "Unknown" with a reason code recorded in `family-usage.md`.
+- **Use without a counter is charged to the wrong person.** It comes from a computer without a counter, or from Remote Agents, which run on Google's computers, and the bot can't tell whose it is. Know these effects:
+  - Someone without a counter, or with a broken one, uses up the Pros of the people who work at the same time, or yours.
+  - Your own Remote Agents count for you while nobody else works, so you can reach 50% or 100% and be paused by them. Give yourself more Pros, or send `/pause off`.
+  - While others work, Remote Agents are charged to them as well, by their tokens.
+  - An estimate can come up to 3 hours late, and so can the message and the pause that follow from it.
+
+  Each step is recorded with its reason in `family-usage.md` and in `bot.log`.
 - **It is an estimate.** The total is Google's, but each person's part is worked out from the tokens.
-- **The pause works on trust.** It covers only the models whose Pros are used up. To end it early, give the person more Pros. Someone who takes the counter off is not paused, and their use shows up as "Unknown". If the counter has a problem, Antigravity carries on as normal.
+- **The pause works on trust.** It covers only the models whose Pros are used up. To end it early, give the person more Pros. Someone who takes the counter off is not paused, and their use is charged to the others (see above). If the counter has a problem, Antigravity carries on as normal.
 - **What people write in Antigravity stays private.** The counter reads only the model name, timestamp, and token counts from Antigravity's local SQLite `gen_metadata` records (with `transcript_full.jsonl` fallback). It sends only those numbers plus a random computer ID, OS, version, and health state through your own authenticated relay (or [ntfy.sh](https://ntfy.sh)) under a long random topic, flushing promptly when a turn ends.
 
 ## Broken counters and new versions
@@ -133,7 +149,7 @@ Every 5 minutes, each counter checks local Antigravity conversation databases (i
 | Yes | Yes, but without tokens | An update of Antigravity has probably changed its files |
 | Yes | No | The counter is broken |
 
-The bot writes to you once about each problem, and only to you. It needs about 3 requests to be sure. `family-agent` looks after the counters in its own chat in the Hermes app, called "Counter watch", and you can ask it about them there or in Telegram: "is everyone's counter OK?". A computer that is off sends nothing, and a counter that can't run at all can't say so. Its use then shows up as "Unknown".
+The bot writes to you once about each problem, and only to you. It needs about 3 requests to be sure. `family-agent` looks after the counters in its own chat in the Hermes app, called "Counter watch", and you can ask it about them there or in Telegram: "is everyone's counter OK?". A computer that is off sends nothing, and a counter that can't run at all can't say so. Its use is then charged to the others or to you, as an estimate.
 
 **When there is a new version of the counter,** put it on this computer with `git pull` and the setup. You can try it on your own computers first, because `/counter` gives you the newest one and everyone else the last one that you released. The bot then asks you if it should go to everyone. After you tap **Yes, send it**, each computer takes it within about an hour. It checks that the version was signed on your computer, tries it, and keeps the old one if it doesn't work. The key for that is made in the setup and never leaves your computer.
 
@@ -159,6 +175,8 @@ Commands and numbers are answered by the script, without AI. Every other message
 | See if the bot runs | `launchctl print gui/$(id -u)/family-limit.bot` |
 | Read its problems | `cat ~/.hermes/profiles/family-agent/family-limit/bot.log` |
 | Update it, or use a new token | `git pull`, then `python3 family_limit.py setup` |
+| Go back to an older version | `git checkout` that version, then `python3 family_limit.py setup`. Shares that were already charged stay. |
+| See how well the split works | `python3 tools/diagnose_bot.py`. It prints numbers and models, but no names. |
 
 To remove everything on a Mac:
 
@@ -191,8 +209,9 @@ To fix something yourself, fork the repository, make the change, run the tests a
 - `family_limit.py`: the family bot, the quota messages and the split
 - `agent/SOUL.md`: the instructions for `family-agent`
 - `counter/family-counter.js`: the counter for each person's computers
+- `tools/`: scripts that only read, to check the split (`diagnose_bot.py`), how finely Google's quota moves (`sample_quota.py`) and which token numbers Antigravity writes down (`token_fields.js`)
 - `relay/`: optional self-hosted authenticated relay for Google Cloud Run + Firestore (`main.py`, `deploy.sh`, `firestore.rules`)
-- `test/test_family_limit.py`, `test/test_relay.py`, `test/run_parallel.py`: the tests. Run them with `python3 test/run_parallel.py` (or `python3 -m unittest discover test`). They need Node.js.
+- `test/test_family_limit.py`, `test/test_shares.py`, `test/test_relay.py`, `test/run_parallel.py`: the tests. Run them with `python3 test/run_parallel.py` (or `python3 -m unittest discover test`). They need Node.js.
 
 ## Contributors
 
